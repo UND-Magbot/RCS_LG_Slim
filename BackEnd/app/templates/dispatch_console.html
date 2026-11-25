@@ -3130,8 +3130,8 @@
       document.getElementById("ft-b3").textContent = c.b3_label;
       document.getElementById("ft-b4").textContent = c.b4_label;
       document.getElementById("ft-d1").textContent = "충전소 복귀 (경유지 경유) → 도킹";
-      document.getElementById("ft-d3").textContent = "기구 동작 3 — 명령 준비 중 (지금은 서버 기록만)";
-      document.getElementById("ft-d4").textContent = "기구 동작 4 — 명령 준비 중 (지금은 서버 기록만)";
+      document.getElementById("ft-d3").textContent = "컨베이어 in · 5초 · 출력 25 (로봇 8090 /conveyor/motor)";
+      document.getElementById("ft-d4").textContent = "컨베이어 stop (로봇 8090 /conveyor/motor)";
       const p = ft.pois.find(x => x.id === c.b2_poi_id);
       document.getElementById("ft-d2").textContent = c.b2_poi_id
         ? `${p ? p.name : "포인트 #" + c.b2_poi_id} 으로 이동 (${c.b2_mode === "direct" ? "직행" : "경유지 경유"})`

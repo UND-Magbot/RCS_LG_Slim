@@ -141,14 +141,39 @@ def resolve_b2_poi(cfg: dict, robot_id: Optional[int]) -> Optional[int]:
 
 # ── 설비 명령 자리 ───────────────────────────────────────────
 
-def equipment_command(robot_id: int, ip: str, button: int) -> str:
-    """기구 동작 명령 (버튼 3·4) — **아직 준비 중. 기록만 남긴다.**
+# ── 기구(컨베이어) 명령 (2026-11-25 사용자 제공) ─────────────────────
+#   버튼 3 (Input)  : POST http://<로봇>:8090/conveyor/motor  {"action":"in","axis":"conv","duration_ms":5000,"power":25}
+#   버튼 4 (Output) : 사용자가 준 주소는 http://10.20.30.103/motor  {"action":"stop","axis":"conv"}
+#     ★ 10.20.30.x 는 로봇 안쪽 망이라 RC1 서버에서 닿지 않는다(2026-11-25 실측: ping·80 포트 모두 실패).
+#       버튼 3 과 같은 로봇 8090 경유 경로(/conveyor/motor)로 보낸다. 본문은 사용자가 준 그대로.
+#   {ip} 는 대상 로봇 IP 로 바뀐다. 명령을 바꾸려면 여기만 고치면 된다.
+EQUIP_COMMANDS = {
+    3: {"url": "http://{ip}:8090/conveyor/motor",
+        "body": {"action": "in", "axis": "conv", "duration_ms": 5000, "power": 25}},
+    4: {"url": "http://{ip}:8090/conveyor/motor",
+        "body": {"action": "stop", "axis": "conv"}},
+}
+EQUIP_TIMEOUT = 8      # 초. LTE 지연까지 감안
 
-    명령어가 정해지면 button(3/4)별로 여기에 보내는 코드를 넣는다.
+
+def equipment_command(robot_id: int, ip: str, button: int) -> str:
+    """기구 동작 명령 (버튼 3·4). 로봇 바퀴는 움직이지 않는다 — 컨베이어만.
+
+    실패(접속 실패·HTTP 400 이상)면 예외를 올린다 → 화면 상태 줄에 "실패: …".
     돌려주는 문자열은 설정 모드(?edit=1) 상태 줄에 뜬다(보기 모드에는 "완료"만).
     """
-    logger.info(f"[field-test] 기구 동작 {button} 자리 실행 — robot={robot_id} ({ip}) · 명령 준비 중(기록만)")
-    return f"기구 동작 {button} 자리 실행 (명령 준비 중 — 기록만)"
+    import requests
+    cmd = EQUIP_COMMANDS.get(button)
+    if not cmd:
+        raise RuntimeError(f"버튼 {button} 명령이 정해지지 않았습니다")
+    url = cmd["url"].format(ip=ip)
+    logger.info(f"[field-test] 기구 동작 {button} 전송 — robot={robot_id} POST {url} {cmd['body']}")
+    r = requests.post(url, json=cmd["body"], timeout=EQUIP_TIMEOUT)
+    text = (r.text or "").strip().replace("\n", " ")[:120]
+    logger.info(f"[field-test] 기구 동작 {button} 응답 HTTP {r.status_code} {text}")
+    if r.status_code >= 400:
+        raise RuntimeError(f"HTTP {r.status_code} {text}")
+    return f"전송 완료 (HTTP {r.status_code}) {text}"
 
 
 _eq: dict[int, dict] = {}       # robot_id → 마지막 기구 동작 {button, result, error, at}

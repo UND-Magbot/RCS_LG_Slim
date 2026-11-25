@@ -529,6 +529,7 @@
           </label>
           <label>버튼 3 이름 (기구) <input id="ft-l3" maxlength="40"></label>
           <label>버튼 4 이름 (기구) <input id="ft-l4" maxlength="40"></label>
+          <label>컨베이어 시간 (ms) — Input·Output 공통 <input id="ft-conv" type="number" min="500" max="60000" step="500"></label>
           <div class="btn-row">
             <button class="btn btn-ghost" id="ft-cancel">취소</button>
             <button class="btn btn-next" id="ft-save">저장</button>
@@ -3130,8 +3131,9 @@
       document.getElementById("ft-b3").textContent = c.b3_label;
       document.getElementById("ft-b4").textContent = c.b4_label;
       document.getElementById("ft-d1").textContent = "충전소 복귀 (경유지 경유) → 도킹";
-      document.getElementById("ft-d3").textContent = "컨베이어 in · 10초 · 출력 25 (로봇 8090 /conveyor/motor)";
-      document.getElementById("ft-d4").textContent = "컨베이어 out · 10초 · 출력 25 (로봇 8090 /conveyor/motor)";
+      const convMs = c.conv_duration_ms;
+      document.getElementById("ft-d3").textContent = `컨베이어 in · ${convMs} ms · 출력 25 (로봇 8090 /conveyor/motor)`;
+      document.getElementById("ft-d4").textContent = `컨베이어 out · ${convMs} ms · 출력 25 (로봇 8090 /conveyor/motor)`;
       const p = ft.pois.find(x => x.id === c.b2_poi_id);
       document.getElementById("ft-d2").textContent = c.b2_poi_id
         ? `${p ? p.name : "포인트 #" + c.b2_poi_id} 으로 이동 (${c.b2_mode === "direct" ? "직행" : "경유지 경유"})`
@@ -3186,6 +3188,7 @@
       document.getElementById("ft-mode").value = c.b2_mode || "route";
       document.getElementById("ft-l3").value = c.b3_label;
       document.getElementById("ft-l4").value = c.b4_label;
+      document.getElementById("ft-conv").value = c.conv_duration_ms;
       document.getElementById("ft-form").hidden = false;
     }
 
@@ -3218,6 +3221,7 @@
           b2_mode: document.getElementById("ft-mode").value,
           b3_label: document.getElementById("ft-l3").value,
           b4_label: document.getElementById("ft-l4").value,
+          conv_duration_ms: document.getElementById("ft-conv").value || 12000,
           robot_id: ft.robotId,
         });
         document.getElementById("ft-form").hidden = true;

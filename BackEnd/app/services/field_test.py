@@ -41,6 +41,7 @@ DEFAULTS = {
     "delay_sec": 2.5,          # (안 씀) 예전 버튼 1 의 도킹 후 대기 — 설정 파일 호환용으로만 남김
     "b3_label": "기구 동작 1", # 버튼 3·4 — 기구 동작 명령(준비 중). 이름만 바꿀 수 있다
     "b4_label": "기구 동작 2",
+    "conv_duration_ms": 12000, # 버튼 3·4 컨베이어 동작 시간(ms) — ✎ 설정에서 바꾼다 (2026-11-25 10000 → 12000)
     "show_grid": False,        # 콘솔 본문에 작업지점 타일(자재실·EOL)을 같이 보일지
 }
 
@@ -74,6 +75,8 @@ def save(patch: dict) -> dict:
             continue
         if k in ("b1_label", "b2_label", "b3_label", "b4_label"):
             v = (str(v or "").strip() or DEFAULTS[k])[:40]
+        elif k == "conv_duration_ms":
+            v = int(max(CONV_MIN_MS, min(CONV_MAX_MS, float(v))))
         elif k == "delay_sec":
             v = max(0.0, min(10.0, float(v)))
         elif k == "b2_mode":
@@ -148,12 +151,15 @@ def resolve_b2_poi(cfg: dict, robot_id: Optional[int]) -> Optional[int]:
 #                     stop 은 쓰지 않는다. 시간·출력은 Input 과 같게(10000 ms · 25).
 #     (처음 받은 주소 10.20.30.103/motor 는 로봇 안쪽 망이라 RC1 서버에서 닿지 않았다 — ping·80 실패 실측)
 #   {ip} 는 대상 로봇 IP 로 바뀐다. 명령을 바꾸려면 여기만 고치면 된다.
+#   duration_ms 는 여기 값이 아니라 **설정(conv_duration_ms)** 으로 덮어쓴다 — 콘솔 ✎ 설정에서 바로 변경.
 EQUIP_COMMANDS = {
     3: {"url": "http://{ip}:8090/conveyor/motor",
-        "body": {"action": "in", "axis": "conv", "duration_ms": 10000, "power": 25}},
+        "body": {"action": "in", "axis": "conv", "duration_ms": 12000, "power": 25}},
     4: {"url": "http://{ip}:8090/conveyor/motor",
-        "body": {"action": "out", "axis": "conv", "duration_ms": 10000, "power": 25}},
+        "body": {"action": "out", "axis": "conv", "duration_ms": 12000, "power": 25}},
 }
+CONV_MIN_MS = 500      # 설정 허용 범위 — 0 이나 실수로 큰 값이 들어가지 않게
+CONV_MAX_MS = 60000
 EQUIP_TIMEOUT = 8      # 초. LTE 지연까지 감안
 
 
@@ -168,8 +174,10 @@ def equipment_command(robot_id: int, ip: str, button: int) -> str:
     if not cmd:
         raise RuntimeError(f"버튼 {button} 명령이 정해지지 않았습니다")
     url = cmd["url"].format(ip=ip)
-    logger.info(f"[field-test] 기구 동작 {button} 전송 — robot={robot_id} POST {url} {cmd['body']}")
-    r = requests.post(url, json=cmd["body"], timeout=EQUIP_TIMEOUT)
+    body = dict(cmd["body"])
+    body["duration_ms"] = int(load().get("conv_duration_ms", DEFAULTS["conv_duration_ms"]))
+    logger.info(f"[field-test] 기구 동작 {button} 전송 — robot={robot_id} POST {url} {body}")
+    r = requests.post(url, json=body, timeout=EQUIP_TIMEOUT)
     text = (r.text or "").strip().replace("\n", " ")[:120]
     logger.info(f"[field-test] 기구 동작 {button} 응답 HTTP {r.status_code} {text}")
     if r.status_code >= 400:

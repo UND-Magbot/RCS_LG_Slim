@@ -82,3 +82,6 @@ _logs/bags/
 BackEnd/default_area.json
 BackEnd/static/robot_speed.json
 BackEnd/static/system_settings.json
+
+# 현장 검증 버튼 설정 (서버마다 다름, 2026-11-25)
+BackEnd/static/field_test.json

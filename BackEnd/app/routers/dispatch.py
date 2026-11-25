@@ -1516,3 +1516,68 @@ def goto_stop(body: GotoStopIn):
 @router.get("/goto/status")
 def goto_status(robot_id: int):
     return dispatch_service.goto_status(robot_id)
+
+
+# ── 현장 검증 버튼 2개 (2026-11-25) ─────────────────────────────
+# 배차 콘솔 본문. 버튼 1 = 충전소 복귀 → 도킹 완료 → N초 → 설비 명령(미정, 기록만)
+#                 버튼 2 = 골라 둔 포인트로 이동(단일 이동 재사용). 상세는 services/field_test.py
+
+
+def _ft_robot_id(cfg: dict, robot_id: Optional[int] = None) -> Optional[int]:
+    """요청 → 설정 → 첫 번째 사용 중 로봇 순으로 대상 로봇을 정한다."""
+    rid = robot_id or cfg.get("robot_id")
+    if rid:
+        return int(rid)
+    from app.database import SessionLocal
+    db = SessionLocal()
+    try:
+        r = db.query(Robot).filter(Robot.is_active == True).order_by(Robot.id).first()
+        return r.id if r else None
+    finally:
+        db.close()
+
+
+@router.get("/field-test")
+def field_test_get(robot_id: Optional[int] = None):
+    from app.services import field_test
+    cfg = field_test.load()
+    rid = _ft_robot_id(cfg, robot_id)
+    return {"settings": cfg, "robot_id": rid, "status": field_test.status(rid)}
+
+
+@router.put("/field-test/settings")
+def field_test_save(body: dict):
+    from app.services import field_test
+    try:
+        return {"settings": field_test.save(body or {})}
+    except (TypeError, ValueError) as e:
+        raise HTTPException(400, f"설정 값 오류: {e}")
+
+
+@router.post("/field-test/run/{button:int}")
+def field_test_run(button: int, robot_id: Optional[int] = None):
+    from app.services import field_test
+    rid = _ft_robot_id(field_test.load(), robot_id)
+    if rid is None:
+        raise HTTPException(404, "등록된 로봇이 없습니다")
+    if button == 1:
+        ok, msg = field_test.run_b1(rid)
+    elif button == 2:
+        ok, msg = field_test.run_b2(rid)
+    else:
+        raise HTTPException(400, "button 은 1 또는 2")
+    if not ok:
+        raise HTTPException(409, msg)
+    return {"ok": True, "robot_id": rid, "status": field_test.status(rid)}
+
+
+@router.post("/field-test/stop")
+def field_test_stop(robot_id: Optional[int] = None):
+    from app.services import field_test
+    rid = _ft_robot_id(field_test.load(), robot_id)
+    if rid is None:
+        raise HTTPException(404, "등록된 로봇이 없습니다")
+    ok, msg = field_test.stop(rid)
+    if not ok:
+        raise HTTPException(409, msg)
+    return {"ok": True, "status": field_test.status(rid)}

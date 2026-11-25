@@ -342,6 +342,33 @@
 
     .empty-state { color: #8a93a6; text-align: center; padding: 40px; font-size: 16px; }
 
+    /* 현장 검증 버튼 (2026-11-25) */
+    .ft-panel { background: #161b24; border: 1px solid #232b38; border-radius: 14px;
+                padding: clamp(12px, 1.8vw, 20px); margin-bottom: 16px; display: flex;
+                flex-direction: column; gap: 12px; }
+    .ft-head { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+    .ft-title { font-size: clamp(16px, 2vw, 20px); font-weight: 700; flex: 1; }
+    .ft-sel, .ft-form input, .ft-form select { background: #0f141b; color: #e6eaf2;
+                border: 1px solid #2f3a4c; border-radius: 8px; padding: 8px 10px; font-size: 15px; }
+    .ft-small { width: auto; padding: 8px 14px; font-size: 14px; }
+    .ft-btns { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; }
+    @media (max-width: 700px) { .ft-btns { grid-template-columns: 1fr; } }
+    .ft-big { min-height: clamp(90px, 16vh, 160px); font-size: clamp(18px, 2.6vw, 28px);
+              border-radius: 14px; white-space: normal; }
+    .ft-b1 { background: #2f8f5a; }
+    .ft-b2 { background: #2f6fff; }
+    .ft-desc { display: grid; grid-template-columns: 1fr 1fr; gap: 14px;
+               font-size: 13px; color: #8a93a6; }
+    .ft-status { display: flex; align-items: center; gap: 10px; font-size: clamp(14px, 1.7vw, 17px);
+                 background: #0f141b; border-radius: 10px; padding: 10px 12px; }
+    .ft-status span { flex: 1; }
+    .ft-status.err { color: #ffa46d; }
+    .ft-status.ok  { color: #6fe0a0; }
+    .ft-form { display: grid; grid-template-columns: 1fr 1fr; gap: 10px 14px;
+               border-top: 1px solid #232b38; padding-top: 12px; }
+    .ft-form label { display: flex; flex-direction: column; gap: 4px; font-size: 13px; color: #9fb0c8; }
+    .ft-form .btn-row { grid-column: 1 / -1; }
+
     /* 모달 */
     .modal-overlay {
       position: fixed; top: 0; right: 0; bottom: 0; left: 0; background: rgba(0,0,0,0.6);
@@ -456,7 +483,43 @@
   <div class="nt-alert" id="nt-alert"></div>
   <div class="content" id="view-dispatch">
     <main>
-      <div class="grid" id="grid"></div>
+      <!-- 현장 검증 버튼 2개 (2026-11-25) — 설비 연동 시험용. 로직은 services/field_test.py
+           작업지점 타일(자재실·EOL)은 이 서버에선 안 써서 기본으로 숨긴다 → [작업지점 보기] 로 켬 -->
+      <section class="ft-panel" id="ft-panel">
+        <div class="ft-head">
+          <span class="ft-title">현장 검증</span>
+          <select id="ft-robot" class="ft-sel" title="대상 로봇"></select>
+          <button class="btn btn-ghost ft-small" id="ft-edit">✎ 설정</button>
+          <button class="btn btn-ghost ft-small" id="ft-grid">작업지점 보기</button>
+        </div>
+        <div class="ft-btns">
+          <button class="btn ft-big ft-b1" id="ft-b1">버튼 1</button>
+          <button class="btn ft-big ft-b2" id="ft-b2">버튼 2</button>
+        </div>
+        <div class="ft-desc">
+          <span id="ft-d1"></span>
+          <span id="ft-d2"></span>
+        </div>
+        <div class="ft-status">
+          <span id="ft-status">대기</span>
+          <button class="btn btn-end ft-small" id="ft-stop">정지</button>
+        </div>
+        <!-- 설정: 버튼 이름 · 버튼 2 목적지 · 대기 시간 -->
+        <div class="ft-form" id="ft-form" hidden>
+          <label>버튼 1 이름 <input id="ft-l1" maxlength="40"></label>
+          <label>버튼 2 이름 <input id="ft-l2" maxlength="40"></label>
+          <label>버튼 2 목적지 <select id="ft-poi"></select></label>
+          <label>이동 방식
+            <select id="ft-mode"><option value="route">경유지 경유</option><option value="direct">직행</option></select>
+          </label>
+          <label>도킹 후 대기(초) <input id="ft-delay" type="number" min="0" max="10" step="0.5"></label>
+          <div class="btn-row">
+            <button class="btn btn-ghost" id="ft-cancel">취소</button>
+            <button class="btn btn-next" id="ft-save">저장</button>
+          </div>
+        </div>
+      </section>
+      <div id="grid-wrap" hidden><div class="grid" id="grid"></div></div>
     </main>
     <aside class="sidebar">
       <div class="sidebar-title"><span>로봇</span><span id="robot-count" style="font-weight:600;color:#6db5ff"></span></div>
@@ -2957,6 +3020,152 @@
     document.getElementById("lg-date").addEventListener("change", e => { if (e.target.value) { lg.date = e.target.value; lgLoad(); } });
     document.getElementById("lg-cont").addEventListener("change", e => { lg.cont = e.target.checked; lgLoad(); });
     document.getElementById("lg-area").addEventListener("change", e => { lg.area = e.target.value; lgLoad(); });
+
+    // ── 현장 검증 버튼 2개 (2026-11-25) ─────────────────────
+    // 버튼 1: 충전소 복귀 → 도킹 완료 → N초 → 설비 명령(미정, 서버에 기록만)
+    // 버튼 2: ✎ 설정에서 고른 포인트로 이동 (단일 이동 재사용)
+    // 이름·목적지·대기 시간은 서버(static/field_test.json)에 저장 → 어느 기기에서 열어도 같다
+    const ft = { cfg: null, robotId: null, pois: [], timer: null };
+
+    function ftRobotLabel(rid) {
+      const r = (data && data.robots || []).find(x => x.robot_id === rid);
+      return r ? r.name : (rid != null ? "로봇 #" + rid : "-");
+    }
+
+    function ftRenderRobots() {
+      const sel = document.getElementById("ft-robot");
+      const robots = (data && data.robots) || [];
+      const html = robots.map(r =>
+        `<option value="${r.robot_id}">${r.name} (ID ${r.robot_id})${r.online ? "" : " · 오프라인"}</option>`).join("");
+      if (sel.dataset.html !== html) { sel.innerHTML = html; sel.dataset.html = html; }
+      if (ft.robotId != null) sel.value = String(ft.robotId);
+    }
+
+    function ftRenderStatus(st) {
+      const el = document.getElementById("ft-status");
+      const box = el.parentElement;
+      box.classList.remove("err", "ok");
+      const b1 = st && st.b1, b2 = st && st.b2;
+      let busy = false;
+      if (b1 && !b1.done) {
+        el.textContent = `${ft.cfg.b1_label} — ${b1.phase}`; busy = true;
+      } else if (b2) {
+        el.textContent = `${ft.cfg.b2_label} — ${b2.phase || "이동 중"} (${b2.poi_name || ""})`; busy = true;
+      } else if (b1 && b1.done) {
+        if (b1.error) { el.textContent = `${ft.cfg.b1_label} — 중단: ${b1.error}`; box.classList.add("err"); }
+        else { el.textContent = `${ft.cfg.b1_label} — 완료 · ${b1.result || ""}`; box.classList.add("ok"); }
+      } else {
+        el.textContent = "대기";
+      }
+      document.getElementById("ft-b1").disabled = busy;
+      document.getElementById("ft-b2").disabled = busy || !ft.cfg.b2_poi_id;
+      document.getElementById("ft-stop").disabled = !busy;
+    }
+
+    function ftRenderCfg() {
+      const c = ft.cfg;
+      document.getElementById("ft-b1").textContent = c.b1_label;
+      document.getElementById("ft-b2").textContent = c.b2_label;
+      document.getElementById("ft-d1").textContent = `충전소 복귀 → 도킹 완료 → ${c.delay_sec}초 뒤 설비 명령 (명령 미정)`;
+      const p = ft.pois.find(x => x.id === c.b2_poi_id);
+      document.getElementById("ft-d2").textContent = c.b2_poi_id
+        ? `${p ? p.name : "포인트 #" + c.b2_poi_id} 으로 이동 (${c.b2_mode === "direct" ? "직행" : "경유지 경유"})`
+        : "목적지 미설정 — ✎ 설정에서 포인트를 고르세요";
+      document.getElementById("grid-wrap").hidden = !c.show_grid;
+      document.getElementById("ft-grid").textContent = c.show_grid ? "작업지점 숨기기" : "작업지점 보기";
+    }
+
+    async function ftLoadPois() {
+      if (ft.robotId == null) return;
+      try {
+        const j = await api(`/api/dispatch/goto/pois?robot_id=${ft.robotId}`);
+        ft.pois = (j.items || []).map(p => ({ id: p.poi_id ?? p.id, name: p.name }));
+      } catch (e) { ft.pois = []; }
+    }
+
+    async function ftRefresh() {
+      try {
+        const q = ft.robotId != null ? `?robot_id=${ft.robotId}` : "";
+        const j = await api(`/api/dispatch/field-test${q}`);
+        const first = !ft.cfg;
+        ft.cfg = j.settings;
+        if (ft.robotId == null) ft.robotId = j.robot_id;
+        if (first) await ftLoadPois();
+        ftRenderRobots();
+        ftRenderCfg();
+        ftRenderStatus(j.status);
+      } catch (e) {
+        document.getElementById("ft-status").textContent = "상태 조회 실패: " + e.message;
+      }
+    }
+
+    async function ftRun(n) {
+      const label = n === 1 ? ft.cfg.b1_label : ft.cfg.b2_label;
+      // 누르면 로봇이 바로 움직이므로 한 번 더 묻는다 (배차 콘솔의 다른 이동 버튼과 같은 규칙)
+      if (!confirm(`[${ftRobotLabel(ft.robotId)}] ${label}\n지금 로봇이 움직입니다. 진행할까요?`)) return;
+      try {
+        const j = await api(`/api/dispatch/field-test/run/${n}?robot_id=${ft.robotId}`, { method: "POST" });
+        ftRenderStatus(j.status);
+        toast(`${label} — 시작`);
+      } catch (e) { toast(`${label} 실패: ${e.message}`); }
+    }
+
+    function ftOpenForm() {
+      const c = ft.cfg;
+      document.getElementById("ft-l1").value = c.b1_label;
+      document.getElementById("ft-l2").value = c.b2_label;
+      document.getElementById("ft-poi").innerHTML = '<option value="">— 선택 —</option>' +
+        ft.pois.map(p => `<option value="${p.id}">${p.name}</option>`).join("");
+      document.getElementById("ft-poi").value = c.b2_poi_id != null ? String(c.b2_poi_id) : "";
+      document.getElementById("ft-mode").value = c.b2_mode || "route";
+      document.getElementById("ft-delay").value = c.delay_sec;
+      document.getElementById("ft-form").hidden = false;
+    }
+
+    async function ftSaveCfg(patch) {
+      const j = await api("/api/dispatch/field-test/settings", { method: "PUT", body: JSON.stringify(patch) });
+      ft.cfg = j.settings;
+      ftRenderCfg();
+    }
+
+    document.getElementById("ft-b1").addEventListener("click", () => ftRun(1));
+    document.getElementById("ft-b2").addEventListener("click", () => ftRun(2));
+    document.getElementById("ft-stop").addEventListener("click", async () => {
+      try { const j = await api(`/api/dispatch/field-test/stop?robot_id=${ft.robotId}`, { method: "POST" });
+            ftRenderStatus(j.status); toast("정지"); }
+      catch (e) { toast("정지 실패: " + e.message); }
+    });
+    document.getElementById("ft-edit").addEventListener("click", () => {
+      const f = document.getElementById("ft-form");
+      if (f.hidden) ftOpenForm(); else f.hidden = true;
+    });
+    document.getElementById("ft-cancel").addEventListener("click", () => { document.getElementById("ft-form").hidden = true; });
+    document.getElementById("ft-save").addEventListener("click", async () => {
+      try {
+        await ftSaveCfg({
+          b1_label: document.getElementById("ft-l1").value,
+          b2_label: document.getElementById("ft-l2").value,
+          b2_poi_id: document.getElementById("ft-poi").value || null,
+          b2_mode: document.getElementById("ft-mode").value,
+          delay_sec: document.getElementById("ft-delay").value || 2.5,
+          robot_id: ft.robotId,
+        });
+        document.getElementById("ft-form").hidden = true;
+        toast("현장 검증 설정 저장");
+      } catch (e) { toast("저장 실패: " + e.message); }
+    });
+    document.getElementById("ft-grid").addEventListener("click", async () => {
+      try { await ftSaveCfg({ show_grid: !ft.cfg.show_grid }); } catch (e) { toast("실패: " + e.message); }
+    });
+    document.getElementById("ft-robot").addEventListener("change", async e => {
+      ft.robotId = parseInt(e.target.value, 10);
+      try { await ftSaveCfg({ robot_id: ft.robotId }); } catch (err) {}
+      await ftLoadPois();
+      ftRefresh();
+    });
+
+    ftRefresh();
+    ft.timer = setInterval(ftRefresh, 2000);
 
     refresh(true);
     sfAlertTick();

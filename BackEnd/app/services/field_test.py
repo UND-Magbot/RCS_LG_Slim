@@ -1,0 +1,292 @@
+"""
+현장 검증 버튼 2개 (2026-11-25, 배차 콘솔 본문)
+
+## 무엇
+- 버튼 1: 충전소 복귀 → 도킹 완료 확인 → `delay_sec`(기본 2.5초) 대기 → 설비 명령 실행
+- 버튼 2: 설정에서 골라 둔 포인트로 이동 (기존 "단일 이동" goto_poi 그대로 사용)
+- 버튼 이름 · 대상 로봇 · 버튼 2 목적지 · 대기 시간은 `static/field_test.json` 에 저장
+  (서버마다 다른 값이라 git 에 넣지 않는다)
+
+## 설비 명령
+- 아직 명령어가 정해지지 않았다 → `equipment_command()` 는 **기록만 남기는 빈 자리**.
+  명령이 정해지면 이 함수만 채우면 된다.
+
+## 왜 기존 충전소 복귀(/remote/dock)를 그대로 부르지 않나
+- 그 엔드포인트는 도킹 명령(charge)을 보내고 **끝을 기다리지 않는다**. 버튼 1 은
+  "도킹이 끝난 뒤" 2~3초를 세야 하므로 charge 이동의 완료(succeeded)까지 봐야 한다.
+- 현장에서 검증된 엔드포인트를 고치지 않으려고, 같은 순서(접근점 → 도착 확인 → charge)를
+  여기서 따로 돈다. 충전소 찾는 규칙도 그 엔드포인트와 같다(로봇 지정 충전소 → 구역 맵 → 아무거나).
+"""
+from __future__ import annotations
+
+import json
+import logging
+import threading
+import time
+from pathlib import Path
+from typing import Optional
+
+logger = logging.getLogger(__name__)
+
+_PATH = Path(__file__).resolve().parent.parent.parent / "static" / "field_test.json"
+
+DEFAULTS = {
+    "robot_id": None,          # 대상 로봇 (None 이면 첫 번째 사용 중 로봇)
+    "b1_label": "충전소 복귀 + 설비 명령",
+    "b2_label": "지정 위치로 이동",
+    "b2_poi_id": None,         # 버튼 2 목적지 (맵 편집에서 찍은 포인트)
+    "b2_mode": "route",        # route(경유지 경유) | direct(직행)
+    "delay_sec": 2.5,          # 버튼 1: 도킹 완료 후 설비 명령까지 대기
+    "show_grid": False,        # 콘솔 본문에 작업지점 타일(자재실·EOL)을 같이 보일지
+}
+
+MOVE_TIMEOUT = 300     # 접근 이동 최대 대기(초) — /remote/dock 과 같은 값
+CHARGE_TIMEOUT = 180   # 도킹(charge) 이동 최대 대기(초)
+POLL_SEC = 1.0
+
+_lock = threading.Lock()
+_jobs: dict[int, dict] = {}            # robot_id → 버튼 1 진행 상태
+_cancel: dict[int, threading.Event] = {}
+
+
+# ── 설정 ────────────────────────────────────────────────────
+
+def load() -> dict:
+    cfg = dict(DEFAULTS)
+    try:
+        if _PATH.exists():
+            saved = json.loads(_PATH.read_text(encoding="utf-8"))
+            if isinstance(saved, dict):
+                cfg.update({k: v for k, v in saved.items() if k in DEFAULTS})
+    except Exception as e:
+        logger.warning(f"[field-test] 설정 읽기 실패(기본값 사용): {e}")
+    return cfg
+
+
+def save(patch: dict) -> dict:
+    cfg = load()
+    for k, v in patch.items():
+        if k not in DEFAULTS:
+            continue
+        if k in ("b1_label", "b2_label"):
+            v = (str(v or "").strip() or DEFAULTS[k])[:40]
+        elif k == "delay_sec":
+            v = max(0.0, min(10.0, float(v)))
+        elif k == "b2_mode":
+            v = v if v in ("route", "direct") else "route"
+        elif k in ("robot_id", "b2_poi_id"):
+            v = int(v) if v not in (None, "") else None
+        elif k == "show_grid":
+            v = bool(v)
+        cfg[k] = v
+    _PATH.parent.mkdir(parents=True, exist_ok=True)
+    _PATH.write_text(json.dumps(cfg, ensure_ascii=False, indent=2), encoding="utf-8")
+    logger.info(f"[field-test] 설정 저장: {cfg}")
+    return cfg
+
+
+# ── 설비 명령 자리 ───────────────────────────────────────────
+
+def equipment_command(robot_id: int, ip: str) -> str:
+    """설비 요청 명령 — **아직 미정. 기록만 남긴다.**
+
+    명령어가 정해지면 여기에 보내는 코드를 넣는다. 돌려주는 문자열은 화면 상태 줄에 뜬다.
+    """
+    logger.info(f"[field-test] 설비 명령 자리 실행 — robot={robot_id} ({ip}) · 명령 미정(기록만)")
+    return "설비 명령 자리 실행 (명령 미정 — 기록만)"
+
+
+# ── 상태 ────────────────────────────────────────────────────
+
+def status(robot_id: Optional[int]) -> dict:
+    from app.services import dispatch_service
+    out = {"robot_id": robot_id, "b1": None, "b2": None}
+    if robot_id is None:
+        return out
+    with _lock:
+        j = _jobs.get(robot_id)
+        out["b1"] = dict(j) if j else None
+    g = dispatch_service.goto_status(robot_id)
+    out["b2"] = g if g.get("running") else None
+    return out
+
+
+def _set(robot_id: int, **kw) -> None:
+    with _lock:
+        if robot_id in _jobs:
+            _jobs[robot_id].update(kw, updated=time.time())
+
+
+def _busy_reason(robot_id: int) -> Optional[str]:
+    """다른 동작이 이 로봇을 몰고 있으면 이유를 돌려준다."""
+    from app.services import dispatch_service as ds
+    with _lock:   # 버튼 1 자신이 수동 이동 표시를 걸므로 먼저 본다 (안내 문구가 정확하게)
+        j = _jobs.get(robot_id)
+        if j and not j.get("done"):
+            return "버튼 1 이 진행 중입니다"
+    with ds._workers_lock:
+        w = ds._workers.get(robot_id)
+        if w is not None and (w.thread is None or w.thread.is_alive()):
+            return "진행 중인 배차가 있습니다. 먼저 종료하세요"
+    with ds._goto_lock:
+        if robot_id in ds._goto:
+            return "단일 이동(버튼 2)이 진행 중입니다"
+    with ds._manual_move_lock:
+        if robot_id in ds._manual_move_robots:
+            return "다른 수동 이동(충전소 복귀 등)이 진행 중입니다"
+    return None
+
+
+# ── 버튼 1 ──────────────────────────────────────────────────
+
+def _find_charger(robot_id: int):
+    """충전소 POI + 접근점(<충전소>-1). /remote/dock 과 같은 규칙."""
+    from app.database import SessionLocal
+    from app.models.robot import Robot
+    from app.models.map import MapPOI, RobotMap
+    db = SessionLocal()
+    try:
+        robot = db.query(Robot).filter(Robot.id == robot_id).first()
+        q = db.query(MapPOI).filter(MapPOI.poi_type == "charging", MapPOI.is_active == True)
+        if robot and robot.charging_id:
+            charger = db.query(MapPOI).filter(MapPOI.id == robot.charging_id).first()
+        elif robot and robot.area_id:
+            m = db.query(RobotMap).filter(RobotMap.area_id == int(robot.area_id),
+                                          RobotMap.is_active == True).order_by(RobotMap.id.desc()).first()
+            charger = q.filter(MapPOI.map_id == m.id).first() if m else q.first()
+        else:
+            charger = q.first()
+        if not charger or charger.world_x is None or charger.world_y is None:
+            return None, None
+        c = (charger.name, charger.world_x, charger.world_y, charger.angle or 0)
+        ap = db.query(MapPOI).filter(MapPOI.map_id == charger.map_id,
+                                     MapPOI.name == f"{charger.name}-1",
+                                     MapPOI.is_active == True).first()
+        a = None
+        if ap and ap.world_x is not None and ap.world_y is not None:
+            a = (ap.name, ap.world_x, ap.world_y, ap.angle if ap.angle is not None else c[3])
+        return c, a
+    finally:
+        db.close()
+
+
+def run_b1(robot_id: int) -> tuple[bool, str]:
+    from app.services import dispatch_service as ds
+    robot = ds._load_robot(robot_id)
+    if not robot or not robot.ip_address:
+        return False, "로봇 정보 없음 또는 IP 미설정"
+    if not robot.is_active:
+        return False, "비활성 로봇"
+    why = _busy_reason(robot_id)
+    if why:
+        return False, why
+    charger, approach = _find_charger(robot_id)
+    if not charger:
+        return False, "충전소 POI를 찾을 수 없습니다 (로봇 관리 [정보]에서 충전소 지정)"
+    ds.cancel_followup(robot_id, "현장 검증 버튼 1")
+    ev = threading.Event()
+    with _lock:
+        _cancel[robot_id] = ev
+        _jobs[robot_id] = {"phase": "준비", "error": None, "done": False,
+                           "charger": charger[0], "started": time.time(), "updated": time.time()}
+    t = threading.Thread(target=_b1_worker, args=(robot_id, robot.ip_address, charger, approach, ev),
+                         name=f"field-b1-{robot_id}", daemon=True)
+    t.start()
+    return True, "ok"
+
+
+def _wait_move(ip: str, move_id, timeout: float, ev: threading.Event) -> str:
+    from app.services import jack_service as js
+    if move_id is None:
+        return "no-id"
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        if ev.is_set():
+            return "stopped"
+        try:
+            st = js.robot_get(ip, f"/chassis/moves/{move_id}").get("state", "")
+        except Exception as e:
+            logger.warning(f"[field-test] 이동 상태 조회 실패(재시도) {ip}: {e}")
+            st = ""
+        if st in ("succeeded", "failed", "cancelled"):
+            return st
+        time.sleep(POLL_SEC)
+    return "timeout"
+
+
+def _b1_worker(robot_id: int, ip: str, charger, approach, ev: threading.Event) -> None:
+    from app.services import dispatch_service as ds
+    from app.services import jack_service as js
+    # 이 스레드가 도는 동안 로봇은 움직인다 → 배차가 이 로봇을 가용으로 잡지 않게 한다
+    ds.manual_move_begin(robot_id, "현장 검증 버튼 1")
+    try:
+        js._stop_flags.pop(ip, None)
+        tgt = approach or charger
+        _set(robot_id, phase=f"충전소로 이동 중 ({tgt[0]})")
+        mv = js.robot_post(ip, "/chassis/moves", {
+            "creator": "rcs", "type": "standard",
+            "target_x": tgt[1], "target_y": tgt[2], "target_ori": tgt[3],
+        })
+        st = _wait_move(ip, mv.get("id"), MOVE_TIMEOUT, ev)
+        if st != "succeeded":
+            _set(robot_id, phase="중단", error=f"충전소 접근 이동 미완료 ({st})", done=True)
+            return
+        _set(robot_id, phase="도킹 중")
+        mv = js.robot_post(ip, "/chassis/moves", {
+            "creator": "rcs", "type": "charge",
+            "target_x": charger[1], "target_y": charger[2], "target_ori": charger[3],
+            "charge_retry_count": 3,
+        })
+        st = _wait_move(ip, mv.get("id"), CHARGE_TIMEOUT, ev)
+        if st != "succeeded":
+            _set(robot_id, phase="중단", error=f"도킹 미완료 ({st})", done=True)
+            return
+        delay = float(load().get("delay_sec", DEFAULTS["delay_sec"]))
+        _set(robot_id, phase=f"도킹 완료 — {delay:g}초 대기")
+        if ev.wait(delay):
+            _set(robot_id, phase="중단", error="정지 버튼", done=True)
+            return
+        msg = equipment_command(robot_id, ip)
+        _set(robot_id, phase="완료", result=msg, done=True)
+        logger.info(f"[field-test] 버튼 1 완료 robot={robot_id}")
+    except Exception as e:
+        logger.exception(f"[field-test] 버튼 1 예외 robot={robot_id}")
+        _set(robot_id, phase="중단", error=str(e), done=True)
+    finally:
+        ds.manual_move_end(robot_id, "현장 검증 버튼 1")
+
+
+# ── 버튼 2 ──────────────────────────────────────────────────
+
+def run_b2(robot_id: int) -> tuple[bool, str]:
+    from app.services import dispatch_service as ds
+    cfg = load()
+    if not cfg.get("b2_poi_id"):
+        return False, "버튼 2 목적지가 없습니다 — ✎ 설정에서 포인트를 고르세요"
+    why = _busy_reason(robot_id)
+    if why:
+        return False, why
+    return ds.goto_poi(robot_id, int(cfg["b2_poi_id"]), cfg.get("b2_mode") or "route")
+
+
+# ── 정지 ────────────────────────────────────────────────────
+
+def stop(robot_id: int) -> tuple[bool, str]:
+    from app.services import dispatch_service as ds
+    from app.services import jack_service as js
+    stopped = False
+    with _lock:
+        ev = _cancel.get(robot_id)
+        j = _jobs.get(robot_id)
+    if ev and j and not j.get("done"):
+        ev.set()
+        robot = ds._load_robot(robot_id)
+        if robot and robot.ip_address:
+            try:   # 지금 이동/도킹 중이면 로봇 쪽 이동도 취소 (/remote/cancel-move 와 같은 호출)
+                js.robot_patch(robot.ip_address, "/chassis/moves/current", {"state": "cancelled"})
+            except Exception as e:
+                logger.warning(f"[field-test] 이동 취소 실패 {robot.ip_address}: {e}")
+        stopped = True
+    ok, _ = ds.goto_stop(robot_id)
+    stopped = stopped or ok
+    return (True, "정지") if stopped else (False, "진행 중인 동작이 없습니다")

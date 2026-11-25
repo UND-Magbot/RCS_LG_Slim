@@ -357,6 +357,10 @@
               border-radius: 14px; white-space: normal; }
     .ft-b1 { background: #2f8f5a; }
     .ft-b2 { background: #2f6fff; }
+    /* 버튼 3·4 = 기구 동작(이동 없음) — 이동 버튼과 색을 다르게 */
+    .ft-b3 { background: #7a4fd6; }
+    .ft-b4 { background: #b8672a; }
+    .ft-eq { min-height: clamp(70px, 11vh, 120px); }
     .ft-desc { display: grid; grid-template-columns: 1fr 1fr; gap: 14px;
                font-size: 13px; color: #8a93a6; }
     .ft-status { display: flex; align-items: center; gap: 10px; font-size: clamp(14px, 1.7vw, 17px);
@@ -502,6 +506,15 @@
           <span id="ft-d1"></span>
           <span id="ft-d2"></span>
         </div>
+        <!-- 기구 동작 버튼 2개 (2026-11-25) — 명령어 준비 중, 지금은 서버 기록만 -->
+        <div class="ft-btns">
+          <button class="btn ft-big ft-eq ft-b3" id="ft-b3">버튼 3</button>
+          <button class="btn ft-big ft-eq ft-b4" id="ft-b4">버튼 4</button>
+        </div>
+        <div class="ft-desc">
+          <span id="ft-d3"></span>
+          <span id="ft-d4"></span>
+        </div>
         <div class="ft-status">
           <span id="ft-status">대기</span>
           <button class="btn btn-end ft-small" id="ft-stop">정지</button>
@@ -514,7 +527,8 @@
           <label>이동 방식
             <select id="ft-mode"><option value="route">경유지 경유</option><option value="direct">직행</option></select>
           </label>
-          <label>도킹 후 대기(초) <input id="ft-delay" type="number" min="0" max="10" step="0.5"></label>
+          <label>버튼 3 이름 (기구) <input id="ft-l3" maxlength="40"></label>
+          <label>버튼 4 이름 (기구) <input id="ft-l4" maxlength="40"></label>
           <div class="btn-row">
             <button class="btn btn-ghost" id="ft-cancel">취소</button>
             <button class="btn btn-next" id="ft-save">저장</button>
@@ -3056,7 +3070,7 @@
     const FT_EDIT = new URLSearchParams(location.search).has("edit");
     if (!FT_EDIT) {
       ["ft-robot", "ft-edit", "ft-grid"].forEach(id => { document.getElementById(id).hidden = true; });
-      document.querySelector(".ft-desc").hidden = true;
+      document.querySelectorAll(".ft-desc").forEach(el => { el.hidden = true; });
     }
 
     function ftRobotLabel(rid) {
@@ -3080,12 +3094,17 @@
       const el = document.getElementById("ft-status");
       const box = el.parentElement;
       box.classList.remove("err", "ok");
-      const b1 = st && st.b1, b2 = st && st.b2;
+      const b1 = st && st.b1, b2 = st && st.b2, eq = st && st.eq;
       let busy = false;
+      const eqLabel = eq ? (eq.button === 3 ? ft.cfg.b3_label : ft.cfg.b4_label) : "";
       if (b1 && !b1.done) {
         el.textContent = `${ft.cfg.b1_label} — ${b1.phase}`; busy = true;
       } else if (b2) {
         el.textContent = `${ft.cfg.b2_label} — ${b2.phase || "이동 중"} (${b2.poi_name || ""})`; busy = true;
+      } else if (eq && (!b1 || !b1.updated || eq.at > b1.updated)) {
+        // 기구 동작이 가장 최근이면 그 결과를 보인다 (보기 모드는 "완료"만)
+        if (eq.error) { el.textContent = `${eqLabel} — 실패: ${eq.error}`; box.classList.add("err"); }
+        else { el.textContent = FT_EDIT ? `${eqLabel} — 완료 · ${eq.result || ""}` : `${eqLabel} — 완료`; box.classList.add("ok"); }
       } else if (b1 && b1.done) {
         if (b1.error) { el.textContent = `${ft.cfg.b1_label} — 중단: ${b1.error}`; box.classList.add("err"); }
         else {
@@ -3098,6 +3117,9 @@
       }
       document.getElementById("ft-b1").disabled = busy;
       document.getElementById("ft-b2").disabled = busy || !ft.cfg.b2_poi_id;
+      // 이동 중에는 기구 동작 버튼도 막는다 (서버도 거부한다)
+      document.getElementById("ft-b3").disabled = busy;
+      document.getElementById("ft-b4").disabled = busy;
       document.getElementById("ft-stop").disabled = !busy;
     }
 
@@ -3105,7 +3127,11 @@
       const c = ft.cfg;
       document.getElementById("ft-b1").textContent = c.b1_label;
       document.getElementById("ft-b2").textContent = c.b2_label;
-      document.getElementById("ft-d1").textContent = `충전소 복귀 → 도킹 완료 → ${c.delay_sec}초 뒤 설비 명령 (명령 미정)`;
+      document.getElementById("ft-b3").textContent = c.b3_label;
+      document.getElementById("ft-b4").textContent = c.b4_label;
+      document.getElementById("ft-d1").textContent = "충전소 복귀 (경유지 경유) → 도킹";
+      document.getElementById("ft-d3").textContent = "기구 동작 3 — 명령 준비 중 (지금은 서버 기록만)";
+      document.getElementById("ft-d4").textContent = "기구 동작 4 — 명령 준비 중 (지금은 서버 기록만)";
       const p = ft.pois.find(x => x.id === c.b2_poi_id);
       document.getElementById("ft-d2").textContent = c.b2_poi_id
         ? `${p ? p.name : "포인트 #" + c.b2_poi_id} 으로 이동 (${c.b2_mode === "direct" ? "직행" : "경유지 경유"})`
@@ -3139,9 +3165,10 @@
     }
 
     async function ftRun(n) {
-      const label = n === 1 ? ft.cfg.b1_label : ft.cfg.b2_label;
-      // 누르면 로봇이 바로 움직이므로 한 번 더 묻는다 (배차 콘솔의 다른 이동 버튼과 같은 규칙)
-      if (!confirm(`[${ftRobotLabel(ft.robotId)}] ${label}\n지금 로봇이 움직입니다. 진행할까요?`)) return;
+      const label = ft.cfg["b" + n + "_label"];
+      // 누르면 바로 동작하므로 한 번 더 묻는다 (1·2 = 로봇 이동, 3·4 = 기구 동작)
+      const what = n <= 2 ? "지금 로봇이 움직입니다." : "지금 기구가 동작합니다.";
+      if (!confirm(`[${ftRobotLabel(ft.robotId)}] ${label}\n${what} 진행할까요?`)) return;
       try {
         const j = await api(`/api/dispatch/field-test/run/${n}?robot_id=${ft.robotId}`, { method: "POST" });
         ftRenderStatus(j.status);
@@ -3157,7 +3184,8 @@
         ft.pois.map(p => `<option value="${p.id}">${p.name}</option>`).join("");
       document.getElementById("ft-poi").value = c.b2_poi_id != null ? String(c.b2_poi_id) : "";
       document.getElementById("ft-mode").value = c.b2_mode || "route";
-      document.getElementById("ft-delay").value = c.delay_sec;
+      document.getElementById("ft-l3").value = c.b3_label;
+      document.getElementById("ft-l4").value = c.b4_label;
       document.getElementById("ft-form").hidden = false;
     }
 
@@ -3169,6 +3197,8 @@
 
     document.getElementById("ft-b1").addEventListener("click", () => ftRun(1));
     document.getElementById("ft-b2").addEventListener("click", () => ftRun(2));
+    document.getElementById("ft-b3").addEventListener("click", () => ftRun(3));
+    document.getElementById("ft-b4").addEventListener("click", () => ftRun(4));
     document.getElementById("ft-stop").addEventListener("click", async () => {
       try { const j = await api(`/api/dispatch/field-test/stop?robot_id=${ft.robotId}`, { method: "POST" });
             ftRenderStatus(j.status); toast("정지"); }
@@ -3186,7 +3216,8 @@
           b2_label: document.getElementById("ft-l2").value,
           b2_poi_id: document.getElementById("ft-poi").value || null,
           b2_mode: document.getElementById("ft-mode").value,
-          delay_sec: document.getElementById("ft-delay").value || 2.5,
+          b3_label: document.getElementById("ft-l3").value,
+          b4_label: document.getElementById("ft-l4").value,
           robot_id: ft.robotId,
         });
         document.getElementById("ft-form").hidden = true;

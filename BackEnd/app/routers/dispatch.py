@@ -1567,8 +1567,10 @@ def field_test_run(button: int, robot_id: Optional[int] = None):
         ok, msg = field_test.run_b1(rid)
     elif button == 2:
         ok, msg = field_test.run_b2(rid)
+    elif button in (3, 4):
+        ok, msg = field_test.run_equip(rid, button)     # 기구 동작 (로봇 이동 없음)
     else:
-        raise HTTPException(400, "button 은 1 또는 2")
+        raise HTTPException(400, "button 은 1~4")
     if not ok:
         raise HTTPException(409, msg)
     return {"ok": True, "robot_id": rid, "status": field_test.status(rid)}

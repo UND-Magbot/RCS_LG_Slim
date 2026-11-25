@@ -2,7 +2,8 @@
 현장 검증 버튼 2개 (2026-11-25, 배차 콘솔 본문)
 
 ## 무엇
-- 버튼 1: 충전소 복귀 → 도킹 완료 확인 → `delay_sec`(기본 2.5초) 대기 → 설비 명령 실행
+- 버튼 1: 충전소 복귀(경유지 경유) → 도킹까지 — **이동만** (2026-11-25 사용자: Job·Place 는 경로 이동만)
+- 버튼 3·4: 기구 동작 명령 — **아직 명령어 준비 중, 기록만** (2026-11-25 추가, 이름은 설정에서)
 - 버튼 2: 설정에서 골라 둔 포인트로 이동 (기존 "단일 이동" goto_poi 그대로 사용)
 - 버튼 이름 · 대상 로봇 · 버튼 2 목적지 · 대기 시간은 `static/field_test.json` 에 저장
   (서버마다 다른 값이라 git 에 넣지 않는다)
@@ -37,7 +38,9 @@ DEFAULTS = {
     "b2_poi_id": None,         # 버튼 2 목적지 (맵 편집에서 찍은 포인트)
     "b2_poi_name": None,       # 그 포인트 이름 — 맵을 저장하면 POI 번호가 새로 매겨지므로 이름으로 다시 찾는다
     "b2_mode": "route",        # route(경유지 경유) | direct(직행)
-    "delay_sec": 2.5,          # 버튼 1: 도킹 완료 후 설비 명령까지 대기
+    "delay_sec": 2.5,          # (안 씀) 예전 버튼 1 의 도킹 후 대기 — 설정 파일 호환용으로만 남김
+    "b3_label": "기구 동작 1", # 버튼 3·4 — 기구 동작 명령(준비 중). 이름만 바꿀 수 있다
+    "b4_label": "기구 동작 2",
     "show_grid": False,        # 콘솔 본문에 작업지점 타일(자재실·EOL)을 같이 보일지
 }
 
@@ -69,7 +72,7 @@ def save(patch: dict) -> dict:
     for k, v in patch.items():
         if k not in DEFAULTS:
             continue
-        if k in ("b1_label", "b2_label"):
+        if k in ("b1_label", "b2_label", "b3_label", "b4_label"):
             v = (str(v or "").strip() or DEFAULTS[k])[:40]
         elif k == "delay_sec":
             v = max(0.0, min(10.0, float(v)))
@@ -138,25 +141,56 @@ def resolve_b2_poi(cfg: dict, robot_id: Optional[int]) -> Optional[int]:
 
 # ── 설비 명령 자리 ───────────────────────────────────────────
 
-def equipment_command(robot_id: int, ip: str) -> str:
-    """설비 요청 명령 — **아직 미정. 기록만 남긴다.**
+def equipment_command(robot_id: int, ip: str, button: int) -> str:
+    """기구 동작 명령 (버튼 3·4) — **아직 준비 중. 기록만 남긴다.**
 
-    명령어가 정해지면 여기에 보내는 코드를 넣는다. 돌려주는 문자열은 화면 상태 줄에 뜬다.
+    명령어가 정해지면 button(3/4)별로 여기에 보내는 코드를 넣는다.
+    돌려주는 문자열은 설정 모드(?edit=1) 상태 줄에 뜬다(보기 모드에는 "완료"만).
     """
-    logger.info(f"[field-test] 설비 명령 자리 실행 — robot={robot_id} ({ip}) · 명령 미정(기록만)")
-    return "설비 명령 자리 실행 (명령 미정 — 기록만)"
+    logger.info(f"[field-test] 기구 동작 {button} 자리 실행 — robot={robot_id} ({ip}) · 명령 준비 중(기록만)")
+    return f"기구 동작 {button} 자리 실행 (명령 준비 중 — 기록만)"
+
+
+_eq: dict[int, dict] = {}       # robot_id → 마지막 기구 동작 {button, result, error, at}
+
+
+def run_equip(robot_id: int, button: int) -> tuple[bool, str]:
+    """버튼 3·4 — 기구 동작. 로봇을 움직이지 않는다.
+
+    ★ 로봇이 이동 중(버튼 1·2·배차·충전소 복귀)이면 거부한다 — 달리는 중에 기구를 움직이지 않게.
+    """
+    from app.services import dispatch_service as ds
+    if button not in (3, 4):
+        return False, "button 은 3 또는 4"
+    robot = ds._load_robot(robot_id)
+    if not robot or not robot.ip_address:
+        return False, "로봇 정보 없음 또는 IP 미설정"
+    why = _busy_reason(robot_id)
+    if why:
+        return False, f"이동 중에는 기구 동작을 할 수 없습니다 — {why}"
+    try:
+        msg = equipment_command(robot_id, robot.ip_address, button)
+        rec = {"button": button, "result": msg, "error": None, "at": time.time()}
+    except Exception as e:
+        logger.exception(f"[field-test] 기구 동작 {button} 실패 robot={robot_id}")
+        rec = {"button": button, "result": None, "error": str(e), "at": time.time()}
+    with _lock:
+        _eq[robot_id] = rec
+    return (rec["error"] is None), (rec["error"] or "ok")
 
 
 # ── 상태 ────────────────────────────────────────────────────
 
 def status(robot_id: Optional[int]) -> dict:
     from app.services import dispatch_service
-    out = {"robot_id": robot_id, "b1": None, "b2": None}
+    out = {"robot_id": robot_id, "b1": None, "b2": None, "eq": None}
     if robot_id is None:
         return out
     with _lock:
         j = _jobs.get(robot_id)
         out["b1"] = dict(j) if j else None
+        e = _eq.get(robot_id)
+        out["eq"] = dict(e) if e else None
     g = dispatch_service.goto_status(robot_id)
     out["b2"] = g if g.get("running") else None
     return out
@@ -308,13 +342,8 @@ def _b1_worker(robot_id: int, ip: str, charger, approach, ev: threading.Event) -
         if st != "succeeded":
             _set(robot_id, phase="중단", error=f"도킹 미완료 ({st})", done=True)
             return
-        delay = float(load().get("delay_sec", DEFAULTS["delay_sec"]))
-        _set(robot_id, phase=f"도킹 완료 — {delay:g}초 대기")
-        if ev.wait(delay):
-            _set(robot_id, phase="중단", error="정지 버튼", done=True)
-            return
-        msg = equipment_command(robot_id, ip)
-        _set(robot_id, phase="완료", result=msg, done=True)
+        # 2026-11-25 — 버튼 1 은 이동(경유지 경유 → 도킹)까지만. 기구 동작은 버튼 3·4 로 분리.
+        _set(robot_id, phase="완료", result="도킹 완료", done=True)
         logger.info(f"[field-test] 버튼 1 완료 robot={robot_id}")
     except Exception as e:
         logger.exception(f"[field-test] 버튼 1 예외 robot={robot_id}")

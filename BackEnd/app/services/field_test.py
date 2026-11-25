@@ -142,14 +142,15 @@ def resolve_b2_poi(cfg: dict, robot_id: Optional[int]) -> Optional[int]:
 # ── 설비 명령 자리 ───────────────────────────────────────────
 
 # ── 기구(컨베이어) 명령 (2026-11-25 사용자 제공) ─────────────────────
-#   버튼 3 (Input)  : POST http://<로봇>:8090/conveyor/motor  {"action":"in","axis":"conv","duration_ms":5000,"power":25}
+#   버튼 3 (Input)  : POST http://<로봇>:8090/conveyor/motor  {"action":"in","axis":"conv","duration_ms":10000,"power":25}
+#                     (2026-11-25 5000 → 10000 ms, 사용자 지시)
 #   버튼 4 (Output) : 사용자가 준 주소는 http://10.20.30.103/motor  {"action":"stop","axis":"conv"}
 #     ★ 10.20.30.x 는 로봇 안쪽 망이라 RC1 서버에서 닿지 않는다(2026-11-25 실측: ping·80 포트 모두 실패).
 #       버튼 3 과 같은 로봇 8090 경유 경로(/conveyor/motor)로 보낸다. 본문은 사용자가 준 그대로.
 #   {ip} 는 대상 로봇 IP 로 바뀐다. 명령을 바꾸려면 여기만 고치면 된다.
 EQUIP_COMMANDS = {
     3: {"url": "http://{ip}:8090/conveyor/motor",
-        "body": {"action": "in", "axis": "conv", "duration_ms": 5000, "power": 25}},
+        "body": {"action": "in", "axis": "conv", "duration_ms": 10000, "power": 25}},
     4: {"url": "http://{ip}:8090/conveyor/motor",
         "body": {"action": "stop", "axis": "conv"}},
 }

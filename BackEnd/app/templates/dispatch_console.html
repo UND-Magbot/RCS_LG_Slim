@@ -368,6 +368,8 @@
                border-top: 1px solid #232b38; padding-top: 12px; }
     .ft-form label { display: flex; flex-direction: column; gap: 4px; font-size: 13px; color: #9fb0c8; }
     .ft-form .btn-row { grid-column: 1 / -1; }
+    /* display:grid/flex 를 준 요소는 hidden 속성이 무시된다 → 패널 안에서는 hidden 을 우선 */
+    .ft-panel [hidden] { display: none !important; }
 
     /* 모달 */
     .modal-overlay {
@@ -3027,6 +3029,16 @@
     // 이름·목적지·대기 시간은 서버(static/field_test.json)에 저장 → 어느 기기에서 열어도 같다
     const ft = { cfg: null, robotId: null, pois: [], timer: null };
 
+    // ★ 보기 모드 / 설정 모드 (2026-11-25 — 고객사도 같이 보는 화면)
+    //   기본 = 보기 모드: 버튼 2개 · 상태 · [정지] 만. 로봇 선택 · ✎ 설정 · 작업지점 보기 · 설명 줄 숨김,
+    //          완료 문구에서 내부 메모("명령 미정" 등)도 뺀다.
+    //   설정 모드 = 주소 끝에 ?edit=1  (예: /api/dispatch/console?edit=1)
+    const FT_EDIT = new URLSearchParams(location.search).has("edit");
+    if (!FT_EDIT) {
+      ["ft-robot", "ft-edit", "ft-grid"].forEach(id => { document.getElementById(id).hidden = true; });
+      document.querySelector(".ft-desc").hidden = true;
+    }
+
     function ftRobotLabel(rid) {
       const r = (data && data.robots || []).find(x => x.robot_id === rid);
       return r ? r.name : (rid != null ? "로봇 #" + rid : "-");
@@ -3053,7 +3065,11 @@
         el.textContent = `${ft.cfg.b2_label} — ${b2.phase || "이동 중"} (${b2.poi_name || ""})`; busy = true;
       } else if (b1 && b1.done) {
         if (b1.error) { el.textContent = `${ft.cfg.b1_label} — 중단: ${b1.error}`; box.classList.add("err"); }
-        else { el.textContent = `${ft.cfg.b1_label} — 완료 · ${b1.result || ""}`; box.classList.add("ok"); }
+        else {
+          // 보기 모드에서는 내부 메모(설비 명령 미정 등)를 보이지 않는다
+          el.textContent = FT_EDIT ? `${ft.cfg.b1_label} — 완료 · ${b1.result || ""}` : `${ft.cfg.b1_label} — 완료`;
+          box.classList.add("ok");
+        }
       } else {
         el.textContent = "대기";
       }
@@ -3071,7 +3087,7 @@
       document.getElementById("ft-d2").textContent = c.b2_poi_id
         ? `${p ? p.name : "포인트 #" + c.b2_poi_id} 으로 이동 (${c.b2_mode === "direct" ? "직행" : "경유지 경유"})`
         : "목적지 미설정 — ✎ 설정에서 포인트를 고르세요";
-      document.getElementById("grid-wrap").hidden = !c.show_grid;
+      document.getElementById("grid-wrap").hidden = !c.show_grid;   // 보기 모드도 이 설정을 따른다(기본 숨김)
       document.getElementById("ft-grid").textContent = c.show_grid ? "작업지점 숨기기" : "작업지점 보기";
     }
 

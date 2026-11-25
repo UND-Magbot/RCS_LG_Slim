@@ -340,6 +340,83 @@ def _wait_move(ip: str, move_id, timeout: float, ev: threading.Event) -> str:
     return "timeout"
 
 
+# ── 도킹 멈춤 자동 재시도 (2026-11-26) ─────────────────────────────
+#   RC1 실측: 도킹 9번 중 1번, 충전기 앞 약 26 cm 에서 충전기를 못 찾고(/planning_state charger_pose 0,0)
+#   3분 넘게 그대로 서 있었다. 손으로 1 m 이상 빼고 다시 시키면 들어갔다.
+#   → 도킹 중 STALL_SEC 동안 위치·방향이 거의 안 변하면 실패로 보고:
+#     도킹 취소 → C1-2(충전소 정면 1.28 m)로 전진 → C1-1 로 복귀 → 도킹 다시 (최대 DOCK_RETRY 번)
+#   C1-1 만으로는 안 된다 — 멈춘 자리가 C1-1 에서 14 cm 라 같은 판단을 반복한다.
+#   정상 도킹(9~27초)은 계속 움직이거나 제자리 회전(방향 변화)을 하므로 걸리지 않는다.
+STALL_SEC = 10.0       # 이만큼 안 움직이면 멈춘 것으로 본다
+STALL_POS_M = 0.03     # 이 안의 위치 변화는 '안 움직임'
+STALL_ORI_DEG = 3.0    # 이 안의 방향 변화는 '안 움직임'
+DOCK_RETRY = 2         # 다시 시도 횟수
+
+
+def _read_pose(ip: str):
+    """(x, y, ori rad) — 못 읽으면 None. 로봇에 읽기만 한다."""
+    try:
+        from app.routers.map import _read_tracked_pose
+        p = _read_tracked_pose(ip, timeout=2.0)
+        if p:
+            return float(p["position"][0]), float(p["position"][1]), float(p.get("ori", 0.0))
+    except Exception:
+        pass
+    return None
+
+
+def _wait_charge(ip: str, move_id, timeout: float, ev: threading.Event) -> str:
+    """도킹(charge) 이동 대기. 끝 상태 또는 'stalled'(멈춤) · 'stopped' · 'timeout'."""
+    import math
+    from app.services import jack_service as js
+    if move_id is None:
+        return "no-id"
+    deadline = time.time() + timeout
+    ref, ref_t = None, time.time()          # 마지막으로 '움직였다'고 본 자세와 시각
+    while time.time() < deadline:
+        if ev.is_set():
+            return "stopped"
+        try:
+            st = js.robot_get(ip, f"/chassis/moves/{move_id}").get("state", "")
+        except Exception as e:
+            logger.warning(f"[field-test] 도킹 상태 조회 실패(재시도) {ip}: {e}")
+            st = ""
+        if st in ("succeeded", "failed", "cancelled"):
+            return st
+        p = _read_pose(ip)
+        if p is not None:
+            if ref is None:
+                ref, ref_t = p, time.time()
+            else:
+                dpos = math.hypot(p[0] - ref[0], p[1] - ref[1])
+                dori = abs(math.degrees(math.atan2(math.sin(p[2] - ref[2]), math.cos(p[2] - ref[2]))))
+                if dpos > STALL_POS_M or dori > STALL_ORI_DEG:
+                    ref, ref_t = p, time.time()
+                elif time.time() - ref_t >= STALL_SEC:
+                    logger.warning(f"[field-test] 도킹 멈춤 감지 {ip} — {STALL_SEC:g}초 동안 "
+                                   f"위치 ({p[0]:.2f}, {p[1]:.2f}) 그대로")
+                    return "stalled"
+        time.sleep(POLL_SEC)
+    return "timeout"
+
+
+def _find_exit(charger):
+    """충전소 정면 출입 경유지 `<충전소>-2` (x, y). 없으면 None."""
+    from app.database import SessionLocal
+    from app.models.map import MapPOI
+    db = SessionLocal()
+    try:
+        c = db.query(MapPOI).filter(MapPOI.name == charger[0], MapPOI.poi_type == "charging",
+                                    MapPOI.is_active == True).first()
+        if not c:
+            return None
+        p = db.query(MapPOI).filter(MapPOI.map_id == c.map_id, MapPOI.name == f"{charger[0]}-2",
+                                    MapPOI.is_active == True).first()
+        return (p.world_x, p.world_y) if p and p.world_x is not None else None
+    finally:
+        db.close()
+
+
 def _b1_worker(robot_id: int, ip: str, charger, approach, ev: threading.Event) -> None:
     from app.services import dispatch_service as ds
     from app.services import jack_service as js
@@ -373,16 +450,45 @@ def _b1_worker(robot_id: int, ip: str, charger, approach, ev: threading.Event) -
         if st != "succeeded":
             _set(robot_id, phase="중단", error=f"충전소 접근 이동 미완료 ({st})", done=True)
             return
-        _set(robot_id, phase="도킹 중")
-        mv = js.robot_post(ip, "/chassis/moves", {
-            "creator": "rcs", "type": "charge",
-            "target_x": charger[1], "target_y": charger[2], "target_ori": charger[3],
-            "charge_retry_count": 3,
-        })
-        st = _wait_move(ip, mv.get("id"), CHARGE_TIMEOUT, ev)
-        if st != "succeeded":
-            _set(robot_id, phase="중단", error=f"도킹 미완료 ({st})", done=True)
-            return
+        exit_pt = _find_exit(charger)
+        for attempt in range(DOCK_RETRY + 1):
+            _set(robot_id, phase="도킹 중" if attempt == 0 else f"도킹 재시도 {attempt}/{DOCK_RETRY}")
+            mv = js.robot_post(ip, "/chassis/moves", {
+                "creator": "rcs", "type": "charge",
+                "target_x": charger[1], "target_y": charger[2], "target_ori": charger[3],
+                "charge_retry_count": 3,
+            })
+            st = _wait_charge(ip, mv.get("id"), CHARGE_TIMEOUT, ev)
+            if st == "succeeded":
+                break
+            if st != "stalled" or attempt == DOCK_RETRY or not (approach and exit_pt):
+                why = "충전기 앞에서 멈춤" if st == "stalled" else st
+                if st == "stalled":   # 멈춘 도킹은 로봇 쪽에서도 끝낸다
+                    try:
+                        js.robot_patch(ip, "/chassis/moves/current", {"state": "cancelled"})
+                    except Exception:
+                        pass
+                extra_msg = "" if (approach and exit_pt) else " — C1-1·C1-2 가 있어야 재시도"
+                _set(robot_id, phase="중단", error=f"도킹 미완료 ({why}){extra_msg}", done=True)
+                return
+            # ── 재시도: 취소 → C1-2 로 전진 → C1-1 로 복귀 ──
+            logger.warning(f"[field-test] 도킹 재시도 {attempt + 1}/{DOCK_RETRY} robot={robot_id} — "
+                           f"C1-2 로 나갔다가 C1-1 로 다시 붙는다")
+            try:
+                js.robot_patch(ip, "/chassis/moves/current", {"state": "cancelled"})
+            except Exception as e:
+                logger.warning(f"[field-test] 도킹 취소 실패(계속): {e}")
+            time.sleep(1.0)
+            for label, (tx, ty) in (("C1-2 로 나가는 중", exit_pt), ("C1-1 로 다시 붙는 중", approach[1:3])):
+                _set(robot_id, phase=f"도킹 재시도 {attempt + 1}/{DOCK_RETRY} — {label}")
+                mv = js.robot_post(ip, "/chassis/moves", {
+                    "creator": "rcs", "type": "standard",
+                    "target_x": tx, "target_y": ty, "target_ori": approach[3],
+                })
+                st2 = _wait_move(ip, mv.get("id"), MOVE_TIMEOUT, ev)
+                if st2 != "succeeded":
+                    _set(robot_id, phase="중단", error=f"도킹 재시도 중 이동 미완료 ({st2})", done=True)
+                    return
         # 2026-11-25 — 버튼 1 은 이동(경유지 경유 → 도킹)까지만. 기구 동작은 버튼 3·4 로 분리.
         _set(robot_id, phase="완료", result="도킹 완료", done=True)
         logger.info(f"[field-test] 버튼 1 완료 robot={robot_id}")

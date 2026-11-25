@@ -278,13 +278,11 @@
   cursor: pointer;
 }
 
-/* 장애물 지우기 구역(Free space) — 맵에 남은 장애물을 지운 곳. 흰색으로 덮어 "지워진" 것처럼 보이게,
-   테두리는 초록 점선(가상벽 빨강 · 조명 주황과 구분) */
+/* 장애물 지우기 구역(Free space) — 지우개로 지운 곳. 옅은 초록 흰색으로 덮어 "지워진" 것처럼 보이게.
+   칸을 합친 직사각형이 여러 개라 테두리를 그리면 격자처럼 보이므로 테두리 없음 */
 .map-polygon__freespace {
-  fill: rgba(255, 255, 255, 0.85);
-  stroke: #2eb872;
-  stroke-width: 2;
-  stroke-dasharray: 4 3;
+  fill: rgba(232, 255, 240, 0.9);
+  stroke: none;
   cursor: pointer;
 }
 

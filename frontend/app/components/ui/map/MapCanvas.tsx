@@ -46,6 +46,8 @@ export function MapCanvas({
   vwAutoGap = false,
   vwGapPx = 0,
   spotCorner = null,
+  eraserRadiusPx = 4,
+  onEraseStroke,
 }: MapCanvasProps) {
   const svgRef = useRef<SVGSVGElement>(null);
   const isPanningRef = useRef(false);
@@ -54,6 +56,14 @@ export function MapCanvas({
   const mousePosRef = useRef<{ x: number; y: number } | null>(null);
   const [mousePos, setMousePos] = useState<{ x: number; y: number } | null>(null);
   const [vwMousePos, setVwMousePos] = useState<{ x: number; y: number } | null>(null);
+  // 장애물 지우개 — 문지르는 중인 점들과 모드(왼쪽=지우기, 오른쪽=되살리기), 붓 원 위치
+  const eraseRef = useRef<{ mode: "erase" | "restore"; points: { x: number; y: number }[] } | null>(null);
+  const [eraseStroke, setEraseStroke] = useState<{ mode: "erase" | "restore"; points: { x: number; y: number }[] } | null>(null);
+  const [brushPos, setBrushPos] = useState<{ x: number; y: number } | null>(null);
+  // 지우개 도구에서 벗어나면 붓 원·진행 중 자국을 치운다
+  useEffect(() => {
+    if (activeTool !== "freespace") { eraseRef.current = null; setEraseStroke(null); setBrushPos(null); }
+  }, [activeTool]);
 
   // lineStartPOI 해제 시 mousePos 초기화
   useEffect(() => {
@@ -144,12 +154,34 @@ export function MapCanvas({
       panStartRef.current = { x: e.clientX, y: e.clientY };
       offsetStartRef.current = { ...offset };
       e.preventDefault();
+      return;
+    }
+    // 장애물 지우개: 왼쪽 버튼 = 지우기, 오른쪽 버튼 = 되살리기 (가운데 버튼은 위에서 화면 이동)
+    if (activeTool === "freespace" && (e.button === 0 || e.button === 2)) {
+      const pos = screenToCanvas(e.clientX, e.clientY);
+      eraseRef.current = { mode: e.button === 2 ? "restore" : "erase", points: [pos] };
+      setEraseStroke({ ...eraseRef.current });
+      e.preventDefault();
     }
   };
 
   const handleMouseMove = (e: MouseEvent<SVGSVGElement>) => {
     const pos = screenToCanvas(e.clientX, e.clientY);
     mousePosRef.current = pos;
+
+    if (activeTool === "freespace") {
+      setBrushPos(pos);
+      if (eraseRef.current) {
+        // 버튼을 뗀 채 들어왔으면(창 밖에서 뗌) 그 자리에서 끝낸다
+        if (!(e.buttons & 1) && !(e.buttons & 2)) {
+          const st = eraseRef.current; eraseRef.current = null; setEraseStroke(null);
+          onEraseStroke?.(st.points, st.mode);
+        } else {
+          eraseRef.current.points.push(pos);
+          setEraseStroke({ mode: eraseRef.current.mode, points: [...eraseRef.current.points] });
+        }
+      }
+    }
 
     // 가상벽 점 찍는 중이면 마우스 위치 갱신 (프리뷰용)
     if (activeTool === "virtualwall" && vwTempPoints.length > 0) {
@@ -179,6 +211,14 @@ export function MapCanvas({
   };
 
   const handleMouseUp = (e: MouseEvent<SVGSVGElement>) => {
+    // 지우개 문지르기 끝 → 페이지가 칸으로 바꿔 구역에 반영
+    if (eraseRef.current) {
+      const st = eraseRef.current;
+      eraseRef.current = null;
+      setEraseStroke(null);
+      onEraseStroke?.(st.points, st.mode);
+      return;
+    }
     if (isPanningRef.current) {
       const wasDragging =
         panStartRef.current &&
@@ -203,8 +243,7 @@ export function MapCanvas({
       activeTool === "polygon" ||
       activeTool === "firewall" ||
       activeTool === "virtualwall" ||
-      activeTool === "spotlight" ||
-      activeTool === "freespace"
+      activeTool === "spotlight"
     ) {
       const pos = screenToCanvas(e.clientX, e.clientY);
       onCanvasClick(pos.x, pos.y);
@@ -272,6 +311,8 @@ export function MapCanvas({
         onMouseDown={handleMouseDown}
         onMouseMove={handleMouseMove}
         onMouseUp={handleMouseUp}
+        onMouseLeave={() => { if (activeTool === "freespace") setBrushPos(null); }}
+        style={activeTool === "freespace" ? { cursor: "none" } : undefined}
         onDoubleClick={() => onCanvasDoubleClick?.()}
         onContextMenu={(e) => e.preventDefault()}
       >
@@ -306,7 +347,24 @@ export function MapCanvas({
             />
           ))}
 
-          {/* 조명 구역 · 장애물 지우기 — 첫 모서리 표시 (두 번째 클릭에서 사각형 완성) */}
+          {/* 장애물 지우개 — 문지르는 중인 자국(지우기 흰색 / 되살리기 빨강) + 붓 크기 원 */}
+          {eraseStroke && eraseStroke.points.length > 0 && (
+            <polyline
+              points={eraseStroke.points.map((p) => `${p.x},${p.y}`).join(" ")}
+              fill="none"
+              stroke={eraseStroke.mode === "erase" ? "rgba(255,255,255,0.75)" : "rgba(255,80,80,0.45)"}
+              strokeWidth={eraserRadiusPx * 2}
+              strokeLinecap="round"
+              strokeLinejoin="round"
+              pointerEvents="none"
+            />
+          )}
+          {activeTool === "freespace" && brushPos && (
+            <circle cx={brushPos.x} cy={brushPos.y} r={eraserRadiusPx}
+              fill="none" stroke="#2eb872" strokeWidth={1.5 / zoom} pointerEvents="none" />
+          )}
+
+          {/* 조명 구역 — 첫 모서리 표시 (두 번째 클릭에서 사각형 완성) */}
           {spotCorner && (
             <circle cx={spotCorner.x} cy={spotCorner.y} r={5 / zoom}
               fill="#f5a623" stroke="#fff" strokeWidth={1.5 / zoom} pointerEvents="none" />

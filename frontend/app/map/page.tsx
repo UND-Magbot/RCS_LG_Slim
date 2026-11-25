@@ -35,6 +35,7 @@ import {
   getStoredBusiness, getStoredArea, setStoredBusiness, setStoredArea,
 } from "@/lib/util/selectedScope";
 import { ConfirmModal } from "../components/ui/robots/ConfirmModal";
+import { makeGrid, polygonsToCells, strokeToCells, cellsToRects, rectToPoints } from "@/lib/freespaceGrid";
 import { useAlert } from "@/lib/context/AlertContext";
 import "./map.css";
 
@@ -464,6 +465,38 @@ export default function MapPage() {
     ]);
   }, [pois, lines, polygons]);
 
+  // ── 장애물 지우개 (2026-11-25) ──
+  //   문지른 자리를 10 cm 칸으로 기록 → 붙은 칸을 직사각형 몇 개로 합쳐 장애물 지우기 구역(freespace)으로 둔다.
+  //   [POI 동기화] 때 로봇에 regionType 12 로 가고, 로봇은 그 안의 맵 장애물을 없는 것으로 본다.
+  //   맵 PNG 는 고치지 않으므로 원본 영역으로 다시 동기화하면 원래대로 돌아간다.
+  const [eraserSizeM, setEraserSizeM] = useState(0.4);      // 붓 지름 (m)
+  const handleEraseStroke = useCallback(
+    (points: { x: number; y: number }[], mode: "erase" | "restore") => {
+      if (!mapMeta || !mapImageSize || mapMeta.grid_resolution <= 0 || points.length === 0) return;
+      const g = makeGrid(mapMeta.grid_resolution, mapImageSize.w, mapImageSize.h);
+      const free = polygons.filter((p) => p.shapeType === "freespace");
+      const cells = polygonsToCells(free, g);
+      const stroke = strokeToCells(points, eraserSizeM / 2 / mapMeta.grid_resolution, g);
+      const before = cells.size;
+      stroke.forEach((k) => (mode === "erase" ? cells.add(k) : cells.delete(k)));
+      if (cells.size === before && mode === "erase") return;     // 이미 지운 곳만 문질렀으면 그대로
+      if (mode === "restore" && free.length === 0) return;
+      pushHistory();                                              // 되돌리기 = 문지르기 한 번 단위
+      const rects = cellsToRects(cells);
+      const others = polygons.filter((p) => p.shapeType !== "freespace");
+      setPolygons([
+        ...others,
+        ...rects.map((r, i) => ({
+          id: generateId("polygon"),
+          points: rectToPoints(r, g),
+          name: `FREE${i + 1}`,
+          shapeType: "freespace",
+        } as PolygonShape)),
+      ]);
+    },
+    [mapMeta, mapImageSize, polygons, eraserSizeM, pushHistory]
+  );
+
   const handleUndo = useCallback(() => {
     setHistory((prev) => {
       if (prev.length === 0) return prev;
@@ -651,26 +684,6 @@ export default function MapPage() {
         }
       } else if (activeTool === "polygon") {
         setPolygonPoints((prev) => [...prev, { x, y }]);
-      } else if (activeTool === "freespace") {
-        // 장애물 지우기 구역(Free space) — 조명 구역과 같은 방식: 대각선 두 모서리 클릭으로 사각형.
-        //   [POI 동기화] 때 로봇에 regionType 12 로 보내면 로봇이 이 안의 맵 장애물을 없는 것으로 본다.
-        //   맵 PNG 는 고치지 않으므로 DB 에서 지우고 다시 동기화하면 원래대로 돌아간다.
-        if (!spotCorner) {
-          setSpotCorner({ x, y });
-        } else {
-          const a = spotCorner;
-          if (Math.abs(x - a.x) > 1 && Math.abs(y - a.y) > 1) {
-            pushHistory();
-            const n = polygons.filter((p) => p.shapeType === "freespace").length;
-            setPolygons((prev) => [...prev, {
-              id: generateId("polygon"),
-              points: [{ x: a.x, y: a.y }, { x, y: a.y }, { x, y }, { x: a.x, y }],
-              name: `FREE${n + 1}`,
-              shapeType: "freespace",
-            } as PolygonShape]);
-          }
-          setSpotCorner(null);
-        }
       } else if (activeTool === "spotlight") {
         // 조명 노이즈 구역 — 두 번 클릭(대각선 두 모서리)으로 사각형.
         //   로봇이 이 안에서 뎁스 카메라를 끄므로(라이다만 동작) 노이즈 점만 덮게 작게 그릴 것.
@@ -1409,6 +1422,8 @@ export default function MapPage() {
                 vwAutoGap={vwAutoGap}
                 vwGapPx={vwGapM / (mapMeta?.grid_resolution || 0.05)}
                 spotCorner={spotCorner}
+                eraserRadiusPx={eraserSizeM / 2 / (mapMeta?.grid_resolution || 0.05)}
+                onEraseStroke={handleEraseStroke}
                 activeTool={activeTool}
                 selectedPOI={selectedPOI}
                 lineStartPOI={lineStartPOI}
@@ -1428,6 +1443,36 @@ export default function MapPage() {
               />
 
               {/* 가상벽 그리기 옵션 — 도구 선택 중에만 표시 */}
+              {/* 장애물 지우개 옵션 — 도구 선택 중에만 표시 */}
+              {activeTool === "freespace" && (
+                <div style={{
+                  position: "absolute", top: 74, left: 16, zIndex: 20,
+                  display: "flex", alignItems: "center", flexWrap: "wrap", gap: 10,
+                  maxWidth: "calc(100% - 32px)",
+                  background: "rgba(20,24,32,0.94)", color: "#e6eaf0",
+                  border: "1px solid #333d4d", borderRadius: 8,
+                  padding: "8px 12px", fontSize: 13,
+                }}>
+                  <span style={{ opacity: 0.75 }}>지우개 굵기</span>
+                  {[0.2, 0.4, 0.6, 1.0].map((m) => (
+                    <button key={m}
+                      style={{
+                        background: eraserSizeM === m ? "#1e5f8b" : "#2a3140", color: "#fff", border: "none",
+                        borderRadius: 4, padding: "4px 10px", cursor: "pointer",
+                      }}
+                      onClick={() => setEraserSizeM(m)}>
+                      {Math.round(m * 100)} cm
+                    </button>
+                  ))}
+                  <span style={{ opacity: 0.75 }}>
+                    왼쪽 끌기 = 지우기 · 오른쪽 끌기 = 되살리기 · 가운데 끌기 = 화면 이동 · 끝나면 [저장] → [POI 동기화]
+                  </span>
+                  <span style={{ opacity: 0.75 }}>
+                    구역 {polygons.filter((p) => p.shapeType === "freespace").length}개
+                  </span>
+                </div>
+              )}
+
               {activeTool === "virtualwall" && (() => {
                 const ip: React.CSSProperties = {
                   width: 58, background: "#0f131a", color: "#e6eaf0",

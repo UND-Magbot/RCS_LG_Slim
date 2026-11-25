@@ -99,6 +99,10 @@ export type MapCanvasProps = {
   vwGapPx?: number;
   /** 조명 구역 그리는 중 — 첫 번째로 찍은 모서리 (두 번째 클릭에서 사각형 완성) */
   spotCorner?: { x: number; y: number } | null;
+  /** 장애물 지우개 붓 반지름 (SVG 픽셀) */
+  eraserRadiusPx?: number;
+  /** 지우개 한 번 문지르기 끝 — 지나간 점들, erase=지우기 / restore=되살리기(오른쪽 버튼) */
+  onEraseStroke?: (points: { x: number; y: number }[], mode: "erase" | "restore") => void;
 };
 
 export type MapToolbarTopProps = {

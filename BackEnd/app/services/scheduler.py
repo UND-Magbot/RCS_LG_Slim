@@ -226,14 +226,30 @@ def _return_to_charger(robot_ip: str, wp_list: list[dict]):
                 charger = wp
                 break
 
-    # 3) 경로에도 없으면 DB에서 첫 번째 충전소 POI 찾기 (폴백)
+    # 3) 경로에도 없으면 **로봇이 속한 구역의 최신 맵**에서 첫 번째 충전소 POI (폴백)
+    #    ★ 2026-11-25 — 예전에는 구역을 보지 않고 DB 전체의 첫 충전소를 골랐다.
+    #      RC1 서버(옛 맵이 많은 DB)에서 강제 종료 후 자동 복귀가 다른 구역(0806) 맵의
+    #      C1 (-0.19,-26.86) 로 출발 — 36 m 떨어진 좌표라 비상정지로 막았다.
+    #      /remote/dock · 현장 검증 버튼 1 과 같은 규칙(구역 맵)으로 맞춘다.
+    #      구역을 모르거나 그 맵에 충전소가 없으면 **복귀하지 않는다**(엉뚱한 곳보다 안전).
     if not charger:
         db = SessionLocal()
         try:
-            charging_poi = db.query(MapPOI).filter(
-                MapPOI.poi_type == "charging",
-                MapPOI.is_active == True,
-            ).first()
+            from app.models.map import RobotMap
+            charging_poi = None
+            area_map = None
+            if area_id is not None:
+                area_map = db.query(RobotMap).filter(
+                    RobotMap.area_id == area_id, RobotMap.is_active == True
+                ).order_by(RobotMap.id.desc()).first()
+            if area_map:
+                charging_poi = db.query(MapPOI).filter(
+                    MapPOI.map_id == area_map.id,
+                    MapPOI.poi_type == "charging",
+                    MapPOI.is_active == True,
+                ).first()
+            else:
+                logger.warning(f"[scheduler] {robot_ip} 구역(area={area_id}) 맵을 못 찾아 충전소 폴백 생략")
             if charging_poi and charging_poi.world_x is not None:
                 charger = {
                     "name": charging_poi.name,

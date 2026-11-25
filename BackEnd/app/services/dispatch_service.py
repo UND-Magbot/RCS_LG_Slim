@@ -2025,14 +2025,24 @@ UNLOAD_ESCAPE_M = 1.2
 
 
 def _load_any_charging_poi(area_id: Optional[int]) -> Optional[dict]:
-    """로봇에 충전소가 지정돼 있지 않을 때의 폴백 — 첫 번째 충전소 POI.
+    """로봇에 충전소가 지정돼 있지 않을 때의 폴백 — **그 구역 최신 맵**의 첫 번째 충전소 POI.
 
     `scheduler._return_to_charger` 의 3단계 폴백과 같은 기준이다. 방향 판정에만
     쓰므로 진입점(C1-1)이 아니라 충전소 자체 좌표면 충분하다.
+    ★ 2026-11-25 — 예전에는 area_id 를 받고도 쓰지 않아 DB 전체의 첫 충전소(다른 구역 맵)를
+      골랐다. 구역을 모르면 None (호출부는 목적지 없음으로 처리).
     """
+    if area_id is None:
+        return None
     db = SessionLocal()
     try:
-        q = db.query(MapPOI).filter(MapPOI.poi_type == "charging",
+        area_map = (db.query(RobotMap)
+                    .filter(RobotMap.area_id == area_id, RobotMap.is_active == True)
+                    .order_by(RobotMap.id.desc()).first())
+        if not area_map:
+            return None
+        q = db.query(MapPOI).filter(MapPOI.map_id == area_map.id,
+                                    MapPOI.poi_type == "charging",
                                     MapPOI.is_active == True)
         poi = q.first()
         if poi and poi.world_x is not None:

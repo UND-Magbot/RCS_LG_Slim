@@ -59,9 +59,10 @@ MAX_SPEED = 1.2
 #     · 로봇 자체 회전 상한  /wheel_control/max_angular_velocity  (그때까지 로봇값 0.8)
 #     · 서버 제자리 회전     jack_service.ROTATE_MAX_AV 0.6 → min(0.6, 이 값)
 #     · 원격 방향 버튼       화면이 0.5 를 보냄 → 서버가 이 값으로 깎음
-#   0.15 미만이면 바퀴가 안 돈다(jack_service.ROTATE_MIN_AV 와 같은 근거).
-DEFAULT_ANGULAR = 0.3
-MIN_ANGULAR = 0.15
+#   ★ RC1 로봇은 0.4 미만을 HTTP 500 으로 거부한다(2026-11-25 실측: 0.4 받음 · 0.35/0.31/0.3 거부).
+#     그래서 기본값·최솟값을 0.4 로 둔다(초당 약 23°, 로봇 원래 값 0.8 의 절반).
+DEFAULT_ANGULAR = 0.4
+MIN_ANGULAR = 0.4
 MAX_ANGULAR = 1.2
 
 _lock = threading.Lock()

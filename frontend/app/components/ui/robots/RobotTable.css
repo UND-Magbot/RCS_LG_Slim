@@ -12,16 +12,39 @@
   table-layout: fixed;
 }
 
-/* Column widths — SN | RobotName | Model | RunState | Online | Signal | Power | Enable | Operation */
-.robot-table col:nth-child(1) { width: 18%; } /* SN */
-.robot-table col:nth-child(2) { width: 14%; } /* RobotName */
-.robot-table col:nth-child(3) { width: 10%; } /* Model */
-.robot-table col:nth-child(4) { width: 12%; } /* RunState */
-.robot-table col:nth-child(5) { width: 9%; }  /* Online */
-.robot-table col:nth-child(6) { width: 11%; } /* Signal */
-.robot-table col:nth-child(7) { width: 10%; } /* Power */
-.robot-table col:nth-child(8) { width: 8%; }  /* Enable */
-.robot-table col:nth-child(9) { width: 8%; }  /* Operation */
+/* Column widths — ID | SN | RobotName | Model | RunState | Online | Signal | Power | 관리(정보·편집·삭제)
+   2026-11-25: ID 열 + 관리 열에 편집·삭제 버튼 추가 */
+.robot-table col:nth-child(1) { width: 5%; }  /* ID */
+.robot-table col:nth-child(2) { width: 16%; } /* SN */
+.robot-table col:nth-child(3) { width: 13%; } /* RobotName */
+.robot-table col:nth-child(4) { width: 9%; }  /* Model */
+.robot-table col:nth-child(5) { width: 9%; }  /* RunState */
+.robot-table col:nth-child(6) { width: 8%; }  /* Online */
+.robot-table col:nth-child(7) { width: 9%; }  /* Signal */
+.robot-table col:nth-child(8) { width: 8%; }  /* Power */
+.robot-table col:nth-child(9) { width: 23%; } /* 관리 */
+
+.robot-table__id {
+  font-weight: var(--font-weight-semibold);
+  color: var(--color-primary);
+}
+
+/* 관리 칸 — 버튼 3개를 한 줄로 (td 자체를 flex 로 하면 표 행 높이가 깨져 안쪽 div 에 건다) */
+.robot-table__ops {
+  display: flex;
+  gap: 6px;
+  justify-content: center;
+  align-items: center;
+}
+
+.robot-table__info-btn--danger {
+  border-color: var(--color-error);
+  color: var(--color-error);
+}
+
+.robot-table__info-btn--danger:hover {
+  background: var(--bg-error-subtle);
+}
 
 .robot-table thead {
   position: sticky;

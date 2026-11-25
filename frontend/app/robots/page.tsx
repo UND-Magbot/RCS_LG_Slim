@@ -7,6 +7,7 @@ import { RobotFilter } from "../components/ui/robots/RobotFilter";
 import { RobotTable } from "../components/ui/robots/RobotTable";
 import { RobotDeviceInfo } from "../components/ui/RobotDeviceInfo";
 import { ConfirmModal } from "../components/ui/robots/ConfirmModal";
+import { Modal } from "../components/ui/Modal";
 import type { RobotFilterState, RobotDevice } from "@/lib/types/robots";
 
 import "./robots.css";
@@ -242,6 +243,78 @@ export default function RobotsPage() {
     ? devices.find((d) => d.id === selectedDeviceId) ?? null
     : null;
 
+  // ── 편집 · 삭제 (2026-11-25) ─────────────────────────────────────────
+  //  편집 = PUT /api/robots/{id} (이름 · IP · 모델). IP 를 바꾸면 서버가 속도 설정 키도 옮긴다.
+  //  삭제 = DELETE /api/robots/{id} — 행을 지우지 않고 사용 안 함(is_active=0)으로 바꾼다.
+  //         같은 로봇을 IP 로 다시 등록하면 서버가 그 행을 되살린다(기록 유지).
+  const [editTarget, setEditTarget] = useState<RobotDevice | null>(null);
+  const [editForm, setEditForm] = useState({ name: "", ip: "", model: "" });
+  const [isSavingEdit, setIsSavingEdit] = useState(false);
+  const [deleteTarget, setDeleteTarget] = useState<RobotDevice | null>(null);
+
+  const openEdit = useCallback((deviceId: string) => {
+    const d = devices.find((x) => x.id === deviceId);
+    if (!d) return;
+    setEditTarget(d);
+    setEditForm({
+      name: d.robotName === "-" ? "" : d.robotName,
+      ip: d.ip ?? "",
+      model: d.model === "-" ? "" : d.model,
+    });
+  }, [devices]);
+
+  const saveEdit = useCallback(async () => {
+    if (!editTarget) return;
+    setIsSavingEdit(true);
+    setErrorMessage(null);
+    setSyncMessage(null);
+    try {
+      const res = await fetch(`${process.env.NEXT_PUBLIC_API_URL}/api/robots/${editTarget.id}`, {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          name: editForm.name.trim() || undefined,
+          ip_address: editForm.ip.trim(),
+          model: editForm.model.trim() || undefined,
+        }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.detail || `HTTP ${res.status}`);
+      const ipChanged = (editTarget.ip ?? "") !== editForm.ip.trim();
+      setSyncMessage(
+        `로봇 정보 수정 완료: ${data.name ?? editForm.name} (ID ${editTarget.id})` +
+          (ipChanged ? " — IP 를 바꿨으면 서버를 다시 켜야 음성·감시가 새 IP 로 붙습니다" : "")
+      );
+      setEditTarget(null);
+      fetchRobots();
+    } catch (e) {
+      setErrorMessage(`로봇 수정 실패: ${e instanceof Error ? e.message : String(e)}`);
+    } finally {
+      setIsSavingEdit(false);
+    }
+  }, [editTarget, editForm, fetchRobots]);
+
+  const confirmDelete = useCallback(async () => {
+    const target = deleteTarget;
+    setDeleteTarget(null);
+    if (!target) return;
+    setErrorMessage(null);
+    setSyncMessage(null);
+    try {
+      const res = await fetch(`${process.env.NEXT_PUBLIC_API_URL}/api/robots/${target.id}`, {
+        method: "DELETE",
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.detail || `HTTP ${res.status}`);
+      setSyncMessage(`로봇 삭제 완료: ${target.robotName} (ID ${target.id}, SN ${target.sn})`);
+      if (selectedDeviceId === target.id) setSelectedDeviceId(null);
+      fetchRobots();
+    } catch (e) {
+      // 작업 중인 로봇은 서버가 409 로 거부한다 — 그 메시지를 그대로 보여 준다
+      setErrorMessage(`로봇 삭제 실패: ${e instanceof Error ? e.message : String(e)}`);
+    }
+  }, [deleteTarget, selectedDeviceId, fetchRobots]);
+
   return (
     <>
 
@@ -354,6 +427,8 @@ export default function RobotsPage() {
                 devices={pagedDevices}
                 onEnableToggle={handleEnableToggle}
                 onInfoClick={setSelectedDeviceId}
+                onEditClick={openEdit}
+                onDeleteClick={(id) => setDeleteTarget(devices.find((d) => d.id === id) ?? null)}
                 togglingDeviceId={togglingDeviceId}
               />
             )}
@@ -404,6 +479,64 @@ export default function RobotsPage() {
             onConfirm={handleConfirm}
             onCancel={() => setConfirmModal(null)}
           />
+
+          {/* 로봇 삭제 확인 (2026-11-25) */}
+          <ConfirmModal
+            open={!!deleteTarget}
+            title="로봇 삭제"
+            message={
+              deleteTarget
+                ? `${deleteTarget.robotName} (ID ${deleteTarget.id}, SN ${deleteTarget.sn}, IP ${deleteTarget.ip ?? "-"}) 를 삭제합니다. 작업 중이면 삭제되지 않습니다. 같은 로봇은 [로봇 등록]으로 다시 등록할 수 있습니다.`
+                : ""
+            }
+            onConfirm={confirmDelete}
+            onCancel={() => setDeleteTarget(null)}
+          />
+
+          {/* 로봇 편집 (2026-11-25) — 이름 · IP · 모델. 충전소·대기장소는 [정보]에서 */}
+          <Modal
+            open={!!editTarget}
+            onClose={() => !isSavingEdit && setEditTarget(null)}
+            title={editTarget ? `로봇 편집 — ID ${editTarget.id} (SN ${editTarget.sn})` : "로봇 편집"}
+            width="440px"
+          >
+            <div style={{ display: "flex", flexDirection: "column", gap: "12px" }}>
+              {([
+                ["name", "로봇 이름", "예: RC1"],
+                ["ip", "IP 주소", "예: 192.168.30.170"],
+                ["model", "모델", "예: longjack"],
+              ] as const).map(([key, label, ph]) => (
+                <label key={key} style={{ display: "flex", flexDirection: "column", gap: "4px", fontSize: "14px" }}>
+                  {label}
+                  <input
+                    className="input"
+                    type="text"
+                    placeholder={ph}
+                    value={editForm[key]}
+                    onChange={(e) => setEditForm((f) => ({ ...f, [key]: e.target.value }))}
+                    onKeyDown={(e) => e.key === "Enter" && saveEdit()}
+                    disabled={isSavingEdit}
+                  />
+                </label>
+              ))}
+              <p style={{ margin: 0, fontSize: "13px", color: "var(--text-muted)" }}>
+                IP 를 바꾸면 속도 설정도 새 IP 로 옮겨집니다. 바꾼 뒤 서버를 다시 켜 주세요.
+                충전소·대기장소는 [정보]에서 지정합니다.
+              </p>
+              <div style={{ display: "flex", gap: "8px", justifyContent: "flex-end" }}>
+                <button className="btn" onClick={() => setEditTarget(null)} disabled={isSavingEdit}>
+                  취소
+                </button>
+                <button
+                  className="btn btn--primary"
+                  onClick={saveEdit}
+                  disabled={isSavingEdit || !editForm.ip.trim()}
+                >
+                  {isSavingEdit ? "저장 중..." : "저장"}
+                </button>
+              </div>
+            </div>
+          </Modal>
         </main>
       </div>
     </div>

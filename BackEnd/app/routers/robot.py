@@ -292,6 +292,30 @@ def api_register_by_ip(ip: str = Query(...), db: Session = Depends(get_db)):
     name = live.get("ROBOTNAME", "") or sn
     model = live.get("MODEL", "")
 
+    # ★ 2026-11-25 — 삭제(soft delete)된 같은 SN 이 남아 있으면 새로 만들지 않고 되살린다.
+    #   삭제는 is_active=0 만 바꾸고 행을 남기는데, serial_number 가 UNIQUE 라
+    #   그대로 INSERT 하면 DB 오류(500)로 재등록이 막혔다. 되살리면 과거 기록도 이어진다.
+    revived = db.query(Robot).filter(Robot.serial_number == sn, Robot.is_active == False).first()
+    if revived:
+        revived.is_active = True
+        revived.ip_address = ip
+        revived.name = name if name != "N/A" else sn
+        if model and model != "N/A":
+            revived.model = model
+        db.commit()
+        db.refresh(revived)
+        log_activity("robot", "robot_create",
+                     f"로봇 재등록 (삭제됐던 SN 되살림): {revived.name} (SN: {sn}, IP: {ip})",
+                     robot_id=revived.id, source="api_register_by_ip")
+        return {
+            "id": revived.id,
+            "name": revived.name,
+            "serial_number": sn,
+            "model": revived.model,
+            "ip_address": ip,
+            "message": f"로봇 재등록 완료: {revived.name} (ID {revived.id}) — 충전소·대기장소를 다시 확인하세요",
+        }
+
     new_robot = Robot(
         name=name if name != "N/A" else sn,
         serial_number=sn,
@@ -560,8 +584,23 @@ def api_get_robot(robot_id: int, db: Session = Depends(get_db)):
 
 @router.put("/{robot_id}", response_model=RobotResponse)
 def api_update_robot(robot_id: int, data: RobotUpdate, db: Session = Depends(get_db)):
-    """RB-02 로봇 정보 수정"""
+    """RB-02 로봇 정보 수정 (로봇 관리 [편집] — 이름 · IP · 모델)"""
+    # ★ 2026-11-25 — IP 변경 시: 다른 로봇과 겹치면 거부 + 속도 설정 키(IP)도 옮긴다
+    before = db.query(Robot).filter(Robot.id == robot_id).first()
+    old_ip = before.ip_address if before else None
+    new_ip = (data.ip_address or "").strip() or None
+    if data.ip_address is not None:
+        data.ip_address = new_ip
+    if new_ip and new_ip != old_ip:
+        clash = db.query(Robot).filter(Robot.ip_address == new_ip, Robot.is_active == True,
+                                       Robot.id != robot_id).first()
+        if clash:
+            raise HTTPException(status_code=409,
+                                detail=f"이미 다른 로봇이 쓰는 IP 입니다 ({new_ip}, {clash.name})")
     result = update_robot(db, robot_id, data)
+    if new_ip and old_ip and new_ip != old_ip:
+        from app.services import speed_settings
+        speed_settings.rename_ip(old_ip, new_ip)
     log_activity("robot", "robot_update",
                  f"로봇 정보 수정: {result.name} (SN: {result.serial_number})",
                  robot_id=robot_id, source="api_update_robot")

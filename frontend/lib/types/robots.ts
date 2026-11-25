@@ -44,6 +44,10 @@ export type RobotTableProps = {
   devices: RobotDevice[];
   onEnableToggle: (deviceId: string) => void;
   onInfoClick: (deviceId: string) => void;
+  /** 로봇 관리 [편집] — 이름 · IP · 모델 (2026-11-25) */
+  onEditClick?: (deviceId: string) => void;
+  /** 로봇 관리 [삭제] — 서버는 사용 안 함(is_active=0)으로 바꾼다 (2026-11-25) */
+  onDeleteClick?: (deviceId: string) => void;
   togglingDeviceId: string | null;
 };
 

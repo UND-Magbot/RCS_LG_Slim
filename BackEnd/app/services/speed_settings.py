@@ -111,6 +111,29 @@ def get(ip: str) -> dict:
     return {"empty": _clamp(empty), "laden": _clamp(laden)}
 
 
+def rename_ip(old_ip: str, new_ip: str) -> bool:
+    """로봇 IP 를 바꿀 때 속도 설정의 키(=IP)도 같이 옮긴다 (2026-11-25).
+
+    robot_speed.json 은 IP 를 키로 쓰므로, 로봇 관리 [편집]에서 IP 만 바꾸면 그 로봇의
+    속도 설정이 빠져 기본값으로 떨어진다. 새 IP 에 이미 값이 있으면 덮어쓰지 않는다.
+    옮겼으면 True.
+    """
+    if not old_ip or not new_ip or old_ip == new_ip:
+        return False
+    with _lock:
+        data = _read()
+        if old_ip not in data or new_ip in data:
+            return False
+        data[new_ip] = data.pop(old_ip)
+        try:
+            _write(data)
+        except Exception as e:
+            logger.exception(f"[speed] robot_speed.json 키 이동 실패: {e}")
+            return False
+    logger.info(f"[speed] 속도 설정 키 이동 {old_ip} → {new_ip}")
+    return True
+
+
 def speed_for(ip: str, laden: bool) -> float:
     """지금 상태에 맞는 속도 한 값. 안전존 해제 시 복구할 기준값이기도 하다."""
     cfg = get(ip)

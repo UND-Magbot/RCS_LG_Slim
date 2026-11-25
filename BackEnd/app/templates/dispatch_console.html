@@ -489,7 +489,7 @@
            작업지점 타일(자재실·EOL)은 이 서버에선 안 써서 기본으로 숨긴다 → [작업지점 보기] 로 켬 -->
       <section class="ft-panel" id="ft-panel">
         <div class="ft-head">
-          <span class="ft-title">현장 검증</span>
+          <span class="ft-title">현장 검증 <span id="ft-target" style="color:#6db5ff;font-weight:600"></span></span>
           <select id="ft-robot" class="ft-sel" title="대상 로봇"></select>
           <button class="btn btn-ghost ft-small" id="ft-edit">✎ 설정</button>
           <button class="btn btn-ghost ft-small" id="ft-grid">작업지점 보기</button>
@@ -3041,16 +3041,19 @@
 
     function ftRobotLabel(rid) {
       const r = (data && data.robots || []).find(x => x.robot_id === rid);
-      return r ? r.name : (rid != null ? "로봇 #" + rid : "-");
+      // 콘솔 로봇 항목의 이름 키는 robot_name (ConsoleRobotItem)
+      return r ? r.robot_name : (rid != null ? "로봇 #" + rid : "-");
     }
 
     function ftRenderRobots() {
       const sel = document.getElementById("ft-robot");
       const robots = (data && data.robots) || [];
       const html = robots.map(r =>
-        `<option value="${r.robot_id}">${r.name} (ID ${r.robot_id})${r.online ? "" : " · 오프라인"}</option>`).join("");
+        `<option value="${r.robot_id}">${r.robot_name} (ID ${r.robot_id})${r.online ? "" : " · 오프라인"}</option>`).join("");
       if (sel.dataset.html !== html) { sel.innerHTML = html; sel.dataset.html = html; }
       if (ft.robotId != null) sel.value = String(ft.robotId);
+      // 보기 모드에서도 어느 로봇에 거는 버튼인지는 제목 옆에 보인다
+      document.getElementById("ft-target").textContent = ft.robotId != null ? "· " + ftRobotLabel(ft.robotId) : "";
     }
 
     function ftRenderStatus(st) {

@@ -1,4 +1,4 @@
-export type MapTool = "select" | "point" | "jackPoint" | "line" | "curveLine" | "polygon" | "del" | "chargingPile" | "currentPos" | "currentPosJack" | "firewall" | "virtualwall" | "spotlight";
+export type MapTool = "select" | "point" | "jackPoint" | "line" | "curveLine" | "polygon" | "del" | "chargingPile" | "currentPos" | "currentPosJack" | "firewall" | "virtualwall" | "spotlight" | "freespace";
 
 export type POIType = "waypoint" | "standby" | "charging" | "firewall" | "jack";
 
@@ -36,8 +36,9 @@ export type PolygonShape = {
   id: string;
   points: { x: number; y: number }[];
   name: string;
-  /** spotlight = 조명 노이즈 구역(로봇 뎁스 카메라 무시 구역, regionType 15) */
-  shapeType?: "polygon" | "firewall" | "spotlight";
+  /** spotlight = 조명 노이즈 구역(로봇 뎁스 카메라 무시 구역, regionType 15)
+   *  freespace = 장애물 지우기 구역(맵에 남은 불필요한 장애물을 지움, regionType 12) */
+  shapeType?: "polygon" | "firewall" | "spotlight" | "freespace";
 };
 
 export type ConnectedRobot = {

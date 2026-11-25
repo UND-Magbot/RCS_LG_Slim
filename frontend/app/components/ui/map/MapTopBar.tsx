@@ -29,6 +29,8 @@ type MapTopBarProps = {
   onRelocalize: () => void;
   onDelete: () => void;
   onApply?: () => void;
+  /** 영역 복사 — 맵 + POI · 경로선 · 구역을 '<이름>_사본' 영역으로 (장애물 지우기 전/후 맵 보관용) */
+  onCopy?: () => void;
   syncDisabled?: boolean;
   applyDisabled?: boolean;
   onBusinessCreated?: (id: number, name: string) => void;
@@ -49,6 +51,7 @@ export function MapTopBar({
   onRelocalize,
   onDelete,
   onApply,
+  onCopy,
   syncDisabled = true,
   applyDisabled = false,
   onBusinessCreated,
@@ -152,6 +155,14 @@ export function MapTopBar({
             title="SLAM 맵 자체를 교체합니다. 로봇 재시작 60~90초. 맵을 새로 만들었을 때만 쓰세요."
           >맵 동기화</button>
           <button className="map-top-bar__btn" onClick={onRelocalize}>위치재조정</button>
+          {onCopy && (
+            <button
+              className="map-top-bar__btn"
+              onClick={onCopy}
+              disabled={applyDisabled}
+              title="이 영역의 맵 · POI · 경로선 · 구역을 '<이름>_사본' 영역으로 복사합니다. 로봇에는 보내지 않습니다."
+            >복사</button>
+          )}
           <button className="map-top-bar__btn" onClick={onDelete}>삭제</button>
         </div>
 

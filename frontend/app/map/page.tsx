@@ -651,6 +651,26 @@ export default function MapPage() {
         }
       } else if (activeTool === "polygon") {
         setPolygonPoints((prev) => [...prev, { x, y }]);
+      } else if (activeTool === "freespace") {
+        // 장애물 지우기 구역(Free space) — 조명 구역과 같은 방식: 대각선 두 모서리 클릭으로 사각형.
+        //   [POI 동기화] 때 로봇에 regionType 12 로 보내면 로봇이 이 안의 맵 장애물을 없는 것으로 본다.
+        //   맵 PNG 는 고치지 않으므로 DB 에서 지우고 다시 동기화하면 원래대로 돌아간다.
+        if (!spotCorner) {
+          setSpotCorner({ x, y });
+        } else {
+          const a = spotCorner;
+          if (Math.abs(x - a.x) > 1 && Math.abs(y - a.y) > 1) {
+            pushHistory();
+            const n = polygons.filter((p) => p.shapeType === "freespace").length;
+            setPolygons((prev) => [...prev, {
+              id: generateId("polygon"),
+              points: [{ x: a.x, y: a.y }, { x, y: a.y }, { x, y }, { x: a.x, y }],
+              name: `FREE${n + 1}`,
+              shapeType: "freespace",
+            } as PolygonShape]);
+          }
+          setSpotCorner(null);
+        }
       } else if (activeTool === "spotlight") {
         // 조명 노이즈 구역 — 두 번 클릭(대각선 두 모서리)으로 사각형.
         //   로봇이 이 안에서 뎁스 카메라를 끄므로(라이다만 동작) 노이즈 점만 덮게 작게 그릴 것.
@@ -1170,6 +1190,40 @@ export default function MapPage() {
   };
 
   const handleCreate = () => console.log("Create");
+  // 영역 복사 (2026-11-25) — 장애물 지우기 전 맵(원본)과 지운 뒤 맵(사본)을 둘 다 두기 위해.
+  //   서버에 **저장된** 내용 기준으로 복사한다 → 저장 안 한 편집은 사본에 안 들어간다(확인 창에서 안내).
+  const [copyConfirmOpen, setCopyConfirmOpen] = useState(false);
+  const handleCopy = () => {
+    if (!selectedArea || !selectedMapId) {
+      showInfo("안내", "복사할 영역을 먼저 선택해 주세요.");
+      return;
+    }
+    setCopyConfirmOpen(true);
+  };
+  const handleCopyConfirm = async () => {
+    setCopyConfirmOpen(false);
+    try {
+      const res = await apiFetch<{ area_id: number; name: string; pois: number; lines: number; polygons: number }>(
+        `/api/map/areas/${selectedArea}/copy`,
+        { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({}) }
+      );
+      if (selectedBusiness) {
+        const data = await apiFetch<{ items: AreaItem[] }>(`/api/map/businesses/${selectedBusiness}/areas`);
+        setAreas(data.items);
+      }
+      setSelectedArea(String(res.area_id));      // 사본으로 바로 이동 — 여기서 장애물 지우기
+      showAlert({
+        title: "복사 완료",
+        message: `'${res.name}' 영역을 만들었습니다 (POI ${res.pois} · 경로선 ${res.lines} · 구역 ${res.polygons}).
+`
+          + `지금 화면은 사본입니다. 로봇에는 아직 보내지 않았습니다 — 바꾼 뒤 [저장] → [POI 동기화].`,
+      });
+    } catch (e: unknown) {
+      const msg = e instanceof Error ? e.message : "복사 실패";
+      showAlert({ title: "복사 실패", message: msg });
+    }
+  };
+
   const handleDelete = () => {
     if (!selectedArea) {
       showInfo("안내", "삭제할 영역을 선택해주세요.");
@@ -1322,6 +1376,7 @@ export default function MapPage() {
               onApply={handleApply}
               onRelocalize={handleRelocalize}
               onDelete={handleDelete}
+              onCopy={handleCopy}
               syncDisabled={!selectedMapId || !selectedMappingId}
               applyDisabled={!selectedArea || !selectedMapId}
               onBusinessCreated={(id, name) => {
@@ -1597,6 +1652,19 @@ export default function MapPage() {
             message={`영역 "${areas.find((a) => String(a.area_id) === selectedArea)?.name ?? ""}"을(를) 삭제하시겠습니까?`}
             onConfirm={handleDeleteConfirm}
             onCancel={() => setDeleteConfirmOpen(false)}
+          />
+
+          {/* 영역 복사 확인 Modal */}
+          <ConfirmModal
+            open={copyConfirmOpen}
+            title="영역 복사"
+            message={`영역 "${areas.find((a) => String(a.area_id) === selectedArea)?.name ?? ""}"을(를) 복사하시겠습니까?
+`
+              + `저장된 맵 · POI · 경로선 · 구역이 '_사본' 영역으로 복사됩니다. 저장하지 않은 편집은 빠집니다.
+`
+              + `R/J 짝 · 현장 검증 목적지는 원본 POI 를 가리키므로 사본에서 쓰려면 다시 지정해야 합니다.`}
+            onConfirm={handleCopyConfirm}
+            onCancel={() => setCopyConfirmOpen(false)}
           />
 
           {/* POI 삭제 확인 Modal */}

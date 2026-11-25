@@ -8,6 +8,7 @@ const modeTools: { key: MapTool; icon: string; label: string }[] = [
   { key: "jackPoint", icon: "⚑", label: "작업 포인트" },
   { key: "virtualwall", icon: "▯", label: "가상벽" },
   { key: "spotlight", icon: "☀", label: "조명 구역" },
+  { key: "freespace", icon: "⌫", label: "장애물 지우기" },
   { key: "del", icon: "✕", label: "삭제" },
 ];
 

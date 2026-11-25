@@ -34,6 +34,7 @@ from app.crud.map import (
     delete_business,
     get_areas,
     create_area,
+    copy_area,
     delete_area,
     save_robot_map,
     get_maps_by_area,
@@ -421,6 +422,53 @@ def _db_spotlight_features(db: Session, map_id: int) -> list[dict]:
     return _build_spotlight_overlay_features(polys)
 
 
+# ── 장애물 지우기 구역 (Free space, regionType 12) ─────────────────────
+#   2026-11-25 — 맵을 딴 뒤 남은 불필요한 장애물(그때 놓여 있던 대차 등)을 지운다.
+#   로봇 REST 문서: "Free spaces are used to clear an area on the map, allowing the robot to
+#   move into those regions. They are used to remove redundant obstacles after the map has been created."
+#   → 맵 PNG 를 고치지 않으므로 [POI 동기화]로 몇 초면 반영, 로봇 재시작 없음.
+#   ★ 우리가 보낸 구역만 id 접두어 FREESPACE_ID_PREFIX 로 구분한다.
+#     - 동기화 때 로봇에서 이 접두어 구역만 걷어내고 DB 것으로 교체 (DB 에서 지우고 동기화 = 롤백)
+#     - 다른 곳(클라우드 편집기 등)에서 만든 regionType 12 는 건드리지 않고 보존
+FREESPACE_REGION_TYPE = "12"
+FREESPACE_ID_PREFIX = "rcsfree_"
+
+
+def _is_our_freespace_feature(feat: dict) -> bool:
+    """로봇 오버레이 feature 가 '우리가 보낸 장애물 지우기 구역'인가 (id 접두어로 판정)."""
+    return str(feat.get("id", "")).startswith(FREESPACE_ID_PREFIX)
+
+
+def _db_freespace_features(db: Session, map_id: int) -> list[dict]:
+    """장애물 지우기 구역(shape_type='freespace') 폴리곤 → 로봇 오버레이 Polygon Feature."""
+    polys = db.query(MapPolygon).filter(
+        MapPolygon.map_id == map_id,
+        MapPolygon.shape_type == "freespace",
+        MapPolygon.is_active == True,
+    ).all()
+    features = []
+    for i, poly in enumerate(polys):
+        points = json.loads(poly.points_json) if isinstance(poly.points_json, str) else poly.points_json
+        coords = [[pt["worldX"], pt["worldY"]] for pt in (points or [])
+                  if pt.get("worldX") is not None and pt.get("worldY") is not None]
+        if len(coords) < 3:
+            continue
+        coords.append(coords[0])     # GeoJSON Polygon 은 닫힌 고리
+        features.append({
+            # 24자 — 로봇 feature id 길이에 맞춤. 접두어로 우리 것을 구분한다
+            "id": (FREESPACE_ID_PREFIX + uuid.uuid4().hex)[:24],
+            "type": "Feature",
+            "geometry": {"type": "Polygon", "coordinates": [coords]},
+            "properties": {
+                "blocked": False,
+                "mapOverlay": True,
+                "name": poly.name or f"FREE{i + 1}",
+                "regionType": FREESPACE_REGION_TYPE,
+            },
+        })
+    return features
+
+
 # ── 로봇 목록 / 연결 확인 ─────────────────────────────────────
 
 @router.get("/robots")
@@ -578,6 +626,26 @@ def api_create_area(body: dict, db: Session = Depends(get_db)):
         raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"영역 생성 에 실패했습니다: {e}")
+
+
+@router.post("/areas/{area_id}/copy", status_code=201)
+def api_copy_area(area_id: int, body: dict | None = None, db: Session = Depends(get_db)):
+    """영역 복사 (2026-11-25) — 맵 + POI · 경로선 · 구역을 새 영역 '<이름>_사본' 으로.
+
+    장애물 지우기 전/후 맵을 둘 다 두기 위한 것. 로봇에는 아무것도 보내지 않는다
+    (로봇 반영은 사본 영역에서 [POI 동기화]를 눌렀을 때).
+    body: {name?: str}  — 비우면 '<원본>_사본'
+    """
+    try:
+        result = copy_area(db, area_id, (body or {}).get("name"))
+        log_activity("map", "area_copy",
+                     f"영역 복사: #{area_id} → {result['name']} (POI {result['pois']} · 경로선 {result['lines']} · 구역 {result['polygons']})",
+                     source="api_copy_area")
+        return result
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"영역 복사에 실패했습니다: {e}")
 
 
 @router.patch("/areas/{area_id}")
@@ -1344,6 +1412,8 @@ def api_sync_map_to_robot(map_id: int, body: dict, db: Session = Depends(get_db)
                             feat_type = str(feat.get("properties", {}).get("type", ""))
                             if _is_spotlight_feature(feat):
                                 pass  # 조명 노이즈 구역은 DB 가 원본 — 기존 것은 버리고 새로 넣는다
+                            elif _is_our_freespace_feature(feat):
+                                pass  # 우리가 보낸 장애물 지우기 구역 — DB 것으로 교체
                             elif _is_firewall_feature(feat):
                                 existing_firewall.append(feat)
                             elif feat_type in CHARGING_TYPES:
@@ -1417,14 +1487,17 @@ def api_sync_map_to_robot(map_id: int, body: dict, db: Session = Depends(get_db)
 
         # 3-1) 조명 노이즈 구역 (regionType 15) — 항상 DB 기준
         new_spotlight = _db_spotlight_features(db, map_id)
+        # 3-2) 장애물 지우기 구역 (regionType 12, 우리 것만) — 항상 DB 기준
+        new_freespace = _db_freespace_features(db, map_id)
 
-        # 4) 병합: 기타 + 충전소 + 가상벽 + Shelves Point + 조명 구역
-        merged = existing_other + new_charging + new_firewall + new_shelves_points + new_spotlight
+        # 4) 병합: 기타 + 충전소 + 가상벽 + Shelves Point + 조명 구역 + 장애물 지우기
+        merged = (existing_other + new_charging + new_firewall + new_shelves_points
+                  + new_spotlight + new_freespace)
         overlay_data["features"] = merged
         overlay_synced = True
         logger.info(f"[sync] 오버레이 병합 완료: 기타={len(existing_other)} + 충전소={len(new_charging)} "
                      f"+ 가상벽={len(new_firewall)} + Shelves Point={len(new_shelves_points)} "
-                     f"+ 조명구역={len(new_spotlight)} = {len(merged)}")
+                     f"+ 조명구역={len(new_spotlight)} + 장애물지우기={len(new_freespace)} = {len(merged)}")
     except Exception as e:
         overlay_error = str(e)
         logger.error(f"[sync] 오버레이 처리 실패: {e}")
@@ -1617,7 +1690,7 @@ def _sync_full_from_server(
                         for f in existing_feats:
                             ft = str(f.get("properties", {}).get("type", ""))
                             if (ft in ("9", "36", "34") or _is_firewall_feature(f)
-                                    or _is_spotlight_feature(f)):
+                                    or _is_spotlight_feature(f) or _is_our_freespace_feature(f)):
                                 continue
                             keep.append(f)
                         merged = keep + list(our_features)
@@ -1775,6 +1848,8 @@ def api_sync_overlays_to_robot(map_id: int, body: dict, db: Session = Depends(ge
 
     # DB에서 조명 노이즈 구역 overlay (regionType 15) — 항상 DB 기준으로 교체
     spot_features = _db_spotlight_features(db, map_id)
+    # DB에서 장애물 지우기 구역 overlay (regionType 12, 우리 것만) — 항상 DB 기준으로 교체
+    free_features = _db_freespace_features(db, map_id)
 
     # DB에서 jack/standby POI → Shelves Point overlay (type=34, subtype=rack)
     shelves_features = []
@@ -1842,13 +1917,14 @@ def api_sync_overlays_to_robot(map_id: int, body: dict, db: Session = Depends(ge
                 # 충전소, 가상벽, Shelves Point 제외 → 나머지 보존
                 if (feat_type not in CHARGING_TYPES and feat_type != "34"
                         and not _is_firewall_feature(feat)
-                        and not _is_spotlight_feature(feat)):
+                        and not _is_spotlight_feature(feat)
+                        and not _is_our_freespace_feature(feat)):
                     existing_other.append(feat)
     except Exception as e:
         logger.warning(f"[sync-overlays] 기존 overlay 읽기 실패: {e}")
 
     # 병합
-    merged = existing_other + charging_features + fw_features + shelves_features + spot_features
+    merged = existing_other + charging_features + fw_features + shelves_features + spot_features + free_features
     overlay_data = {"type": "FeatureCollection", "features": merged}
     overlay_json = _json.dumps(overlay_data)
 
@@ -1908,6 +1984,7 @@ def api_sync_overlays_to_robot(map_id: int, body: dict, db: Session = Depends(ge
         "firewall": len(fw_features),
         "shelves_point": len(shelves_features),
         "spotlight": len(spot_features),
+        "freespace": len(free_features),
         "total_features": len(merged),
     }
 

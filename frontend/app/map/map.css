@@ -278,6 +278,16 @@
   cursor: pointer;
 }
 
+/* 장애물 지우기 구역(Free space) — 맵에 남은 장애물을 지운 곳. 흰색으로 덮어 "지워진" 것처럼 보이게,
+   테두리는 초록 점선(가상벽 빨강 · 조명 주황과 구분) */
+.map-polygon__freespace {
+  fill: rgba(255, 255, 255, 0.85);
+  stroke: #2eb872;
+  stroke-width: 2;
+  stroke-dasharray: 4 3;
+  cursor: pointer;
+}
+
 /* 조명 노이즈 구역 — 로봇 뎁스 카메라를 끄는 곳. 가상벽(빨강)과 구분되게 주황 */
 .map-polygon__spotlight {
   fill: rgba(245, 166, 35, 0.3);

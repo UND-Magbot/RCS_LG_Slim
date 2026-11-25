@@ -103,6 +103,128 @@ def create_area(db: Session, business_id: int, name: str) -> dict:
     return {"area_id": area.area_id, "business_id": area.business_id, "name": area.name, "created_at": area.created_at, "updated_at": area.updated_at}
 
 
+def copy_area(db: Session, area_id: int, new_name: str | None = None) -> dict:
+    """영역 복사 — 최신 맵 1개 + POI · 경로선 · 구역(가상벽·조명·장애물 지우기)을 새 영역으로 복제 (2026-11-25).
+
+    용도: 장애물 지우기 전 맵(원본)과 지운 뒤 맵(사본)을 둘 다 두고 비교·되돌리기.
+      - 로봇 쪽 맵(robot_map_id)은 같은 것을 가리킨다 → 어느 쪽에서 [POI 동기화]하느냐로 로봇 오버레이가 바뀐다
+      - 맵 파일(이미지·썸네일·맵 데이터)은 새 이름으로 복사 — 사본 영역을 지워도 원본 파일이 지워지지 않게
+        (delete_map 이 파일까지 지운다)
+      - 복사하지 않는 것: R/J 짝(job_points) · 경유지 예약 · 태블릿 슬롯 · 현장 검증 버튼 목적지
+        (모두 원본 POI 번호를 가리킨다 — 사본에서 쓰려면 다시 지정)
+    """
+    import shutil
+    import uuid
+    from pathlib import Path
+
+    src_area = db.query(Area).filter(Area.area_id == area_id, Area.is_active == True).first()
+    if not src_area:
+        raise HTTPException(status_code=404, detail="영역을 찾지 못했습니다.")
+    src_map = (
+        db.query(RobotMap)
+        .filter(RobotMap.area_id == area_id, RobotMap.is_active == True)
+        .order_by(RobotMap.id.desc())          # get_maps_by_area 와 같은 기준 — 화면에 보이는 최신 맵
+        .first()
+    )
+    if not src_map:
+        raise HTTPException(status_code=400, detail="이 영역에 저장된 맵이 없습니다.")
+
+    # 이름: 지정값 → 없으면 '<원본>_사본', 겹치면 _사본2, _사본3 …
+    names = {a.name for a in db.query(Area).filter(Area.business_id == src_area.business_id,
+                                                   Area.is_active == True).all()}
+    name = (new_name or "").strip() or f"{src_area.name}_사본"
+    if name in names:
+        if new_name and new_name.strip():
+            raise HTTPException(status_code=409, detail=f"같은 이름의 영역이 있습니다: {name}")
+        n = 2
+        while f"{src_area.name}_사본{n}" in names:
+            n += 1
+        name = f"{src_area.name}_사본{n}"
+
+    base_dir = Path(__file__).resolve().parent.parent.parent      # BackEnd
+    copied_files: list[Path] = []
+
+    def _copy_static(url: str | None, prefix: str) -> str | None:
+        """/static/... 파일이면 새 이름으로 복사해 새 경로 반환. 외부 URL(로봇 주소)은 그대로."""
+        if not url or not url.startswith("/static/"):
+            return url
+        src = base_dir / url.lstrip("/")
+        if not src.exists():
+            return url
+        dst = src.with_name(f"{prefix}_{uuid.uuid4().hex[:12]}{src.suffix}")
+        shutil.copy2(src, dst)
+        copied_files.append(dst)
+        return "/static/" + dst.relative_to(base_dir / "static").as_posix()
+
+    try:
+        area = Area(business_id=src_area.business_id, name=name,
+                    is_main_floor=getattr(src_area, "is_main_floor", True))
+        db.add(area)
+        db.flush()
+
+        # 맵 행 — id · 시각 · 영역 · 파일 경로만 새로, 나머지 열은 그대로
+        skip = {"id", "area_id", "created_at", "updated_at"}
+        cols = {c.name: getattr(src_map, c.name) for c in RobotMap.__table__.columns if c.name not in skip}
+        cols["image_url"] = _copy_static(src_map.image_url, "map_img")
+        cols["thumbnail_url"] = _copy_static(src_map.thumbnail_url, "map_thumb")
+        cols["download_url"] = _copy_static(src_map.download_url, "map_data")
+        cols["trajectories_url"] = _copy_static(src_map.trajectories_url, "map_traj")
+        cols["bag_url"] = _copy_static(src_map.bag_url, "map_bag")
+        new_map = RobotMap(area_id=area.area_id, **cols)
+        db.add(new_map)
+        db.flush()
+
+        # POI — 원본 id → 새 id 매핑 (경로선 끝점 변환용)
+        poi_skip = {"id", "map_id", "created_at", "updated_at"}
+        id_map: dict[int, int] = {}
+        src_pois = db.query(MapPOI).filter(MapPOI.map_id == src_map.id).all()
+        for p in src_pois:
+            np_ = MapPOI(map_id=new_map.id,
+                         **{c.name: getattr(p, c.name) for c in MapPOI.__table__.columns if c.name not in poi_skip})
+            if np_.area_name == src_area.name:
+                np_.area_name = name
+            db.add(np_)
+            db.flush()
+            id_map[p.id] = np_.id
+
+        line_skip = {"id", "map_id", "from_poi_id", "to_poi_id", "created_at", "updated_at"}
+        n_lines = 0
+        for ln in db.query(MapLine).filter(MapLine.map_id == src_map.id).all():
+            if ln.from_poi_id not in id_map or ln.to_poi_id not in id_map:
+                continue
+            nl = MapLine(map_id=new_map.id, from_poi_id=id_map[ln.from_poi_id], to_poi_id=id_map[ln.to_poi_id],
+                         **{c.name: getattr(ln, c.name) for c in MapLine.__table__.columns if c.name not in line_skip})
+            if nl.area_name == src_area.name:
+                nl.area_name = name
+            db.add(nl)
+            n_lines += 1
+
+        poly_skip = {"id", "map_id", "created_at", "updated_at"}
+        n_polys = 0
+        for pg in db.query(MapPolygon).filter(MapPolygon.map_id == src_map.id).all():
+            db.add(MapPolygon(map_id=new_map.id,
+                              **{c.name: getattr(pg, c.name) for c in MapPolygon.__table__.columns if c.name not in poly_skip}))
+            n_polys += 1
+
+        db.commit()
+    except Exception:
+        db.rollback()
+        for f in copied_files:          # 실패하면 복사한 파일도 치운다
+            try:
+                f.unlink()
+            except Exception:
+                pass
+        raise
+
+    logger.info(f"[copy_area] 영역 복사 {src_area.name}(#{area_id}, 맵 #{src_map.id}) → {name}"
+                f"(#{area.area_id}, 맵 #{new_map.id}): POI {len(id_map)} · 경로선 {n_lines} · 구역 {n_polys}")
+    return {
+        "area_id": area.area_id, "name": name, "map_id": new_map.id,
+        "source_area_id": area_id, "source_map_id": src_map.id,
+        "pois": len(id_map), "lines": n_lines, "polygons": n_polys,
+    }
+
+
 def delete_area(db: Session, area_id: int) -> dict:
     area = db.query(Area).filter(Area.area_id == area_id).first()
     if not area:

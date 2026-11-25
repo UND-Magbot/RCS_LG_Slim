@@ -203,7 +203,8 @@ export function MapCanvas({
       activeTool === "polygon" ||
       activeTool === "firewall" ||
       activeTool === "virtualwall" ||
-      activeTool === "spotlight"
+      activeTool === "spotlight" ||
+      activeTool === "freespace"
     ) {
       const pos = screenToCanvas(e.clientX, e.clientY);
       onCanvasClick(pos.x, pos.y);
@@ -295,6 +296,7 @@ export function MapCanvas({
               className={
                 poly.shapeType === "firewall" ? "map-polygon__firewall"
                   : poly.shapeType === "spotlight" ? "map-polygon__spotlight"
+                  : poly.shapeType === "freespace" ? "map-polygon__freespace"
                   : "map-polygon__shape"
               }
               onClick={(e) => {
@@ -304,7 +306,7 @@ export function MapCanvas({
             />
           ))}
 
-          {/* 조명 구역 — 첫 모서리 표시 (두 번째 클릭에서 사각형 완성) */}
+          {/* 조명 구역 · 장애물 지우기 — 첫 모서리 표시 (두 번째 클릭에서 사각형 완성) */}
           {spotCorner && (
             <circle cx={spotCorner.x} cy={spotCorner.y} r={5 / zoom}
               fill="#f5a623" stroke="#fff" strokeWidth={1.5 / zoom} pointerEvents="none" />

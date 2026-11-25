@@ -35,6 +35,7 @@ DEFAULTS = {
     "b1_label": "충전소 복귀 + 설비 명령",
     "b2_label": "지정 위치로 이동",
     "b2_poi_id": None,         # 버튼 2 목적지 (맵 편집에서 찍은 포인트)
+    "b2_poi_name": None,       # 그 포인트 이름 — 맵을 저장하면 POI 번호가 새로 매겨지므로 이름으로 다시 찾는다
     "b2_mode": "route",        # route(경유지 경유) | direct(직행)
     "delay_sec": 2.5,          # 버튼 1: 도킹 완료 후 설비 명령까지 대기
     "show_grid": False,        # 콘솔 본문에 작업지점 타일(자재실·EOL)을 같이 보일지
@@ -78,11 +79,61 @@ def save(patch: dict) -> dict:
             v = int(v) if v not in (None, "") else None
         elif k == "show_grid":
             v = bool(v)
+        elif k == "b2_poi_name":
+            continue            # 이름은 아래에서 b2_poi_id 로부터 채운다(화면이 보낸 값은 쓰지 않음)
         cfg[k] = v
+    if "b2_poi_id" in patch:
+        cfg["b2_poi_name"] = _poi_name(cfg["b2_poi_id"])
     _PATH.parent.mkdir(parents=True, exist_ok=True)
     _PATH.write_text(json.dumps(cfg, ensure_ascii=False, indent=2), encoding="utf-8")
     logger.info(f"[field-test] 설정 저장: {cfg}")
     return cfg
+
+
+def _poi_name(poi_id: Optional[int]) -> Optional[str]:
+    if not poi_id:
+        return None
+    from app.database import SessionLocal
+    from app.models.map import MapPOI
+    db = SessionLocal()
+    try:
+        p = db.query(MapPOI).filter(MapPOI.id == int(poi_id)).first()
+        return p.name if p else None
+    finally:
+        db.close()
+
+
+def resolve_b2_poi(cfg: dict, robot_id: Optional[int]) -> Optional[int]:
+    """버튼 2 목적지의 **지금** POI 번호.
+
+    ★ 2026-11-25 — 맵 편집에서 [저장]하면 POI 를 지우고 새로 넣어 번호가 바뀐다
+      (T1: 2021 → 2035). 번호만 저장해 두면 저장할 때마다 버튼 2 목적지가 사라진다.
+      → 번호가 살아 있으면 그대로, 없으면 **로봇 구역 최신 맵에서 같은 이름**으로 찾는다.
+    """
+    from app.database import SessionLocal
+    from app.models.map import MapPOI, RobotMap
+    from app.models.robot import Robot
+    pid, name = cfg.get("b2_poi_id"), cfg.get("b2_poi_name")
+    db = SessionLocal()
+    try:
+        if pid:
+            p = db.query(MapPOI).filter(MapPOI.id == int(pid), MapPOI.is_active == True).first()
+            if p:
+                return p.id
+        if not name or robot_id is None:
+            return None
+        robot = db.query(Robot).filter(Robot.id == robot_id).first()
+        if not robot or not robot.area_id:
+            return None
+        m = db.query(RobotMap).filter(RobotMap.area_id == int(robot.area_id),
+                                      RobotMap.is_active == True).order_by(RobotMap.id.desc()).first()
+        if not m:
+            return None
+        p = db.query(MapPOI).filter(MapPOI.map_id == m.id, MapPOI.name == name,
+                                    MapPOI.is_active == True).first()
+        return p.id if p else None
+    finally:
+        db.close()
 
 
 # ── 설비 명령 자리 ───────────────────────────────────────────
@@ -263,10 +314,14 @@ def run_b2(robot_id: int) -> tuple[bool, str]:
     cfg = load()
     if not cfg.get("b2_poi_id"):
         return False, "버튼 2 목적지가 없습니다 — ✎ 설정에서 포인트를 고르세요"
+    pid = resolve_b2_poi(cfg, robot_id)
+    if not pid:
+        return False, (f"버튼 2 목적지 '{cfg.get('b2_poi_name') or cfg.get('b2_poi_id')}' 를 맵에서 찾지 못했습니다"
+                       " — ✎ 설정에서 다시 고르세요")
     why = _busy_reason(robot_id)
     if why:
         return False, why
-    return ds.goto_poi(robot_id, int(cfg["b2_poi_id"]), cfg.get("b2_mode") or "route")
+    return ds.goto_poi(robot_id, pid, cfg.get("b2_mode") or "route")
 
 
 # ── 정지 ────────────────────────────────────────────────────

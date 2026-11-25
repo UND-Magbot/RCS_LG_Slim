@@ -1542,6 +1542,9 @@ def field_test_get(robot_id: Optional[int] = None):
     from app.services import field_test
     cfg = field_test.load()
     rid = _ft_robot_id(cfg, robot_id)
+    # 맵 저장으로 POI 번호가 바뀌었으면 화면에는 지금 번호를 준다(이름으로 다시 찾은 것)
+    if cfg.get("b2_poi_id"):
+        cfg["b2_poi_id"] = field_test.resolve_b2_poi(cfg, rid) or cfg["b2_poi_id"]
     return {"settings": cfg, "robot_id": rid, "status": field_test.status(rid)}
 
 

@@ -42,6 +42,7 @@ DEFAULTS = {
     "b3_label": "기구 동작 1", # 버튼 3·4 — 기구 동작 명령(준비 중). 이름만 바꿀 수 있다
     "b4_label": "기구 동작 2",
     "conv_duration_ms": 12000, # 버튼 3·4 컨베이어 동작 시간(ms) — ✎ 설정에서 바꾼다 (2026-11-25 10000 → 12000)
+    "conv_power": 25,          # 버튼 3·4 컨베이어 출력 — ✎ 설정에서 바꾼다
     "show_grid": False,        # 콘솔 본문에 작업지점 타일(자재실·EOL)을 같이 보일지
 }
 
@@ -77,6 +78,8 @@ def save(patch: dict) -> dict:
             v = (str(v or "").strip() or DEFAULTS[k])[:40]
         elif k == "conv_duration_ms":
             v = int(max(CONV_MIN_MS, min(CONV_MAX_MS, float(v))))
+        elif k == "conv_power":
+            v = int(max(CONV_MIN_POWER, min(CONV_MAX_POWER, float(v))))
         elif k == "delay_sec":
             v = max(0.0, min(10.0, float(v)))
         elif k == "b2_mode":
@@ -160,6 +163,8 @@ EQUIP_COMMANDS = {
 }
 CONV_MIN_MS = 500      # 설정 허용 범위 — 0 이나 실수로 큰 값이 들어가지 않게
 CONV_MAX_MS = 60000
+CONV_MIN_POWER = 1     # 출력 범위 — 컨베이어 쪽 상한 미확인, 0~100 단위로 가정 [추정]
+CONV_MAX_POWER = 100
 EQUIP_TIMEOUT = 8      # 초. LTE 지연까지 감안
 
 
@@ -175,7 +180,9 @@ def equipment_command(robot_id: int, ip: str, button: int) -> str:
         raise RuntimeError(f"버튼 {button} 명령이 정해지지 않았습니다")
     url = cmd["url"].format(ip=ip)
     body = dict(cmd["body"])
-    body["duration_ms"] = int(load().get("conv_duration_ms", DEFAULTS["conv_duration_ms"]))
+    cfg = load()
+    body["duration_ms"] = int(cfg.get("conv_duration_ms", DEFAULTS["conv_duration_ms"]))
+    body["power"] = int(cfg.get("conv_power", DEFAULTS["conv_power"]))
     logger.info(f"[field-test] 기구 동작 {button} 전송 — robot={robot_id} POST {url} {body}")
     r = requests.post(url, json=body, timeout=EQUIP_TIMEOUT)
     text = (r.text or "").strip().replace("\n", " ")[:120]

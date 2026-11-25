@@ -754,6 +754,12 @@ def _replace_url_host(url: str, new_ip: str) -> str:
     """
     if not url or not new_ip:
         return url
+    # ★ 2026-11-25 — RC1(S600) 펌웨어는 매핑 결과 주소를 **앞부분 없이** 준다
+    #   ("/mappings/7.png"). 종전에는 host 가 없으면 그대로 돌려줘서 다운로드가 전부
+    #   "Invalid URL ... No scheme supplied" 로 실패 → 새 맵(LGIT_POC)이 화면에 안 보였다.
+    #   '/' 로 시작하는 경로면 로봇 REST 주소(8090)를 앞에 붙인다.
+    if url.startswith("/") and not url.startswith("//"):
+        return f"http://{new_ip}:8090{url}"
     try:
         from urllib.parse import urlparse, urlunparse
         p = urlparse(url)

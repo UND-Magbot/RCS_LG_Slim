@@ -857,6 +857,12 @@
           <input type="range" id="sp-laden" min="0.3" max="1.2" step="0.1" class="vc-range">
           <span class="vc-value" id="sp-laden-val">-</span>
         </div>
+        <!-- 회전 속도 (2026-11-25) — 로봇 자체 회전 · 서버 제자리 회전 · 원격 방향 버튼을 한 값으로 -->
+        <div class="vc-row">
+          <span class="vc-label" style="width:104px">회전 속도<br><span style="font-size:11px">(제자리·코너)</span></span>
+          <input type="range" id="sp-angular" min="0.15" max="1.2" step="0.05" class="vc-range">
+          <span class="vc-value" id="sp-angular-val">-</span>
+        </div>
         <div class="vc-hint" id="sp-now">현재 상태: -</div>
         <!-- 2026-09-18 [?왜 적재 속도를 낮춰야 하나요] 설명 삭제 (현장 요청) -->
       </div>
@@ -2233,6 +2239,7 @@
       if (typeof d === "number") { spPaintOne("sp-speed", d); return; }
       spPaintOne("sp-speed", d.empty_speed != null ? d.empty_speed : d.max_forward_velocity);
       spPaintOne("sp-laden", d.laden_speed);
+      spPaintAng(d.angular_speed);
       const now = document.getElementById("sp-now");
       if (now) {
         now.textContent = d.laden
@@ -2261,6 +2268,19 @@
     }
     spBind("sp-speed", "empty_speed", "공차 속도");
     spBind("sp-laden", "laden_speed", "적재 속도");
+    // 회전 속도 — rad/s 와 초당 각도(°/s)를 같이 보여 준다 (rad/s 만으로는 감이 안 온다)
+    function spAngText(v) { return v.toFixed(2) + " rad/s (" + Math.round(v * 180 / Math.PI) + "°/s)"; }
+    function spPaintAng(v) {
+      const n = Number(v);
+      if (!isFinite(n)) return;
+      document.getElementById("sp-angular").value = n;
+      document.getElementById("sp-angular-val").textContent = spAngText(n);
+    }
+    document.getElementById("sp-angular").oninput = (e) => {
+      const v = Number(e.target.value);
+      document.getElementById("sp-angular-val").textContent = spAngText(v);
+      cfgMark("speed", "angular_speed", v);
+    };
 
     // ── 전방 장애물 안전거리 (Yellow/Red) ───────────────
     // [id, 서버키, 단위, 화면배율]

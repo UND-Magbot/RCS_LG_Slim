@@ -781,6 +781,13 @@ def api_send_twist(robot_ip: str, body: dict):
     import json as _json
     lv = body.get("linear_velocity", 0)
     av = body.get("angular_velocity", 0)
+    # 원격 방향 버튼 회전도 [회전 속도] 설정을 넘지 않게 깎는다 (2026-11-25, 화면은 0.5 를 보냄)
+    try:
+        from app.services import speed_settings as _sps
+        _cap = _sps.angular_for(robot_ip)
+        av = max(-_cap, min(_cap, float(av or 0)))
+    except Exception:
+        pass
     # ★ 2026-09-29 — 잭이 움직이는 중이면 조이스틱 이동도 받지 않는다(정지 명령 0,0 은 통과).
     #   서버의 잭 명령이 진행 중(잠금 보유)이거나 잭 멈춤을 아직 확인 못 한 경우다.
     #   jack_service._motion_guard 주석 참조 — 달리면서 랙을 내리는 사고를 막는 관문이다.
@@ -849,6 +856,7 @@ def api_get_speed(robot_ip: str, db: Session = Depends(get_db)):
         "max_forward_velocity": cfg["empty"],   # 하위호환 (= 공차 속도)
         "empty_speed": cfg["empty"],
         "laden_speed": cfg["laden"],
+        "angular_speed": cfg["angular"],            # 회전 속도 설정값 (rad/s)
         "laden": jack_service.is_laden(robot_ip),   # 지금 랙을 들고 있나
         "max_backward_velocity": 0.5,
         "max_angular_velocity": 1.2,
@@ -891,15 +899,19 @@ def api_set_speed(robot_ip: str, body: dict, db: Session = Depends(get_db)):
 
     empty = body.get("empty_speed", body.get("max_forward_velocity"))
     laden = body.get("laden_speed")
-    if empty is None and laden is None:
+    angular = body.get("angular_speed")
+    if empty is None and laden is None and angular is None:
         raise HTTPException(status_code=400,
-                            detail="empty_speed 또는 laden_speed 가 필요합니다")
+                            detail="empty_speed · laden_speed · angular_speed 중 하나가 필요합니다")
 
     cfg = speed_settings.set_speeds(
         robot_ip,
         empty=float(empty) if empty is not None else None,
         laden=float(laden) if laden is not None else None,
+        angular=float(angular) if angular is not None else None,
     )
+    # 회전 속도는 안전존과 상관없으므로 바로 적용 (안전존은 직진 속도만 다룬다)
+    angular_applied = jack_service.apply_angular_speed(robot_ip) if angular is not None else None
     # ★ 2026-09-15 — 안전존이 서행·정지를 걸어둔 동안에는 **로봇에 직접 쓰지 않는다.**
     #   종전에는 무조건 즉시 적용해서, RED(속도 0)로 세워둔 로봇에 슬라이더를
     #   만지면 그 값이 그대로 들어가 **정지해야 할 상황에서 다시 움직일 수 있었다.**
@@ -921,6 +933,8 @@ def api_set_speed(robot_ip: str, body: dict, db: Session = Depends(get_db)):
         "max_forward_velocity": cfg["empty"],   # 하위호환
         "empty_speed": cfg["empty"],
         "laden_speed": cfg["laden"],
+        "angular_speed": cfg["angular"],
+        "angular_applied": angular_applied,
         "laden": jack_service.is_laden(robot_ip),
         "applied": applied,
         "safety_zone": zone,        # 화면에서 "안전존 제한 중" 을 띄우라고 주는 값

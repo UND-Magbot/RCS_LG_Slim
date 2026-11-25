@@ -54,6 +54,16 @@ DEFAULT_LADEN = 0.8
 MIN_SPEED = 0.1
 MAX_SPEED = 1.2
 
+# ── 회전 속도 (2026-11-25, RC1 현장 검증 — "회전이 너무 빨리 돈다") ──
+#   회전은 직진 속도와 따로 논다. 세 군데를 이 한 값으로 묶는다(rad/s).
+#     · 로봇 자체 회전 상한  /wheel_control/max_angular_velocity  (그때까지 로봇값 0.8)
+#     · 서버 제자리 회전     jack_service.ROTATE_MAX_AV 0.6 → min(0.6, 이 값)
+#     · 원격 방향 버튼       화면이 0.5 를 보냄 → 서버가 이 값으로 깎음
+#   0.15 미만이면 바퀴가 안 돈다(jack_service.ROTATE_MIN_AV 와 같은 근거).
+DEFAULT_ANGULAR = 0.3
+MIN_ANGULAR = 0.15
+MAX_ANGULAR = 1.2
+
 _lock = threading.Lock()
 
 
@@ -108,7 +118,20 @@ def get(ip: str) -> dict:
         #   그대로 0.8 을 쓰면 "랙을 들면 오히려 빨라지는" 설정이 된다 —
         #   기본값 때문에 안전이 나빠지는 일은 없어야 한다.
         laden = min(DEFAULT_LADEN, empty)
-    return {"empty": _clamp(empty), "laden": _clamp(laden)}
+    try:
+        angular = float(saved["angular"])
+    except (KeyError, TypeError, ValueError):
+        angular = DEFAULT_ANGULAR
+    return {"empty": _clamp(empty), "laden": _clamp(laden), "angular": _clamp_ang(angular)}
+
+
+def _clamp_ang(v: float) -> float:
+    return max(MIN_ANGULAR, min(MAX_ANGULAR, float(v)))
+
+
+def angular_for(ip: str) -> float:
+    """이 로봇의 회전 속도 상한(rad/s)."""
+    return get(ip)["angular"]
 
 
 def rename_ip(old_ip: str, new_ip: str) -> bool:
@@ -141,7 +164,8 @@ def speed_for(ip: str, laden: bool) -> float:
 
 
 def set_speeds(ip: str, empty: Optional[float] = None,
-               laden: Optional[float] = None) -> dict:
+               laden: Optional[float] = None,
+               angular: Optional[float] = None) -> dict:
     """값을 저장한다. 준 항목만 바꾼다.
 
     `empty` 를 바꿀 때는 **DB `robots.max_speed` 에도 같이 쓴다** — 서버 시작 때
@@ -150,10 +174,11 @@ def set_speeds(ip: str, empty: Optional[float] = None,
     cur = get(ip)
     new_empty = _clamp(empty) if empty is not None else cur["empty"]
     new_laden = _clamp(laden) if laden is not None else cur["laden"]
+    new_ang = _clamp_ang(angular) if angular is not None else cur["angular"]
 
     with _lock:
         data = _read()
-        data[ip] = {"empty": new_empty, "laden": new_laden}
+        data[ip] = {"empty": new_empty, "laden": new_laden, "angular": new_ang}
         try:
             _write(data)
         except Exception as e:
@@ -162,13 +187,13 @@ def set_speeds(ip: str, empty: Optional[float] = None,
 
     if empty is not None:
         _save_db_max_speed(ip, new_empty)
-    logger.info(f"[speed] {ip} 공차 {new_empty} / 적재 {new_laden} m/s 저장")
+    logger.info(f"[speed] {ip} 공차 {new_empty} / 적재 {new_laden} m/s · 회전 {new_ang} rad/s 저장")
     if new_laden > new_empty:
         # 막지는 않는다 — 현장에서 일부러 그렇게 두어야 할 사정이 있을 수 있다.
         # 다만 사고 후 로그에서 "왜 랙 들고 더 빨랐나" 를 추적할 수 있어야 한다.
         logger.warning(f"[speed] {ip} ★ 적재 속도({new_laden})가 공차({new_empty})보다 "
                        f"빠르게 설정됨 — 랙을 들면 제동거리가 길어진다. 의도한 값인지 확인할 것")
-    return {"empty": new_empty, "laden": new_laden}
+    return {"empty": new_empty, "laden": new_laden, "angular": new_ang}
 
 
 def _save_db_max_speed(ip: str, v: float) -> None:

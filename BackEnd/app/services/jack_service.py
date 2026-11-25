@@ -714,6 +714,27 @@ def set_laden(ip: str, laden: bool, *, apply_speed: bool = True) -> None:
     apply_state_speed(ip)
 
 
+def apply_angular_speed(ip: str) -> bool:
+    """회전 속도 상한을 로봇에 적용한다 (2026-11-25). 실패해도 예외를 올리지 않는다.
+
+    직진 속도와 **따로 보낸다** — 이 로봇(RC1)은 직진 속도 0 을 HTTP 500 으로 거부했다.
+    회전 키도 거부할 수 있으므로, 같이 보내다 직진 속도까지 못 들어가는 일이 없게 분리한다.
+    """
+    try:
+        from app.services import speed_settings
+        v = speed_settings.angular_for(ip)
+        r = requests.post(robot_url(ip, "/robot-params"),
+                          json={"/wheel_control/max_angular_velocity": float(v)},
+                          timeout=5)
+        ok = r.status_code < 400
+        why = "성공" if ok else f"거부(HTTP {r.status_code} {r.text[:80]})"
+        logger.info(f"[speed] {ip} 회전 속도 {v} rad/s 적용 {why}")
+        return ok
+    except Exception as e:
+        logger.warning(f"[speed] {ip} 회전 속도 적용 실패(무시): {e}")
+        return False
+
+
 def apply_state_speed(ip: str) -> bool:
     """지금 적재 상태에 맞는 속도를 로봇에 적용한다. 실패해도 예외를 올리지 않는다."""
     try:
@@ -2213,6 +2234,15 @@ def _rotate_in_place_impl(robot_ip: str, target_ori: float,
         mark_twist_unfit(robot_ip, "원격 모드 전환 실패")
         return False
 
+    # 회전 속도 상한 — 콘솔 [회전 속도] 설정(2026-11-25). 기존 0.6 을 넘지 않게.
+    #   느리게 돌면 180° 에 시간이 더 걸리므로 그만큼 타임아웃을 늘린다(반 바퀴 + 3초).
+    try:
+        from app.services import speed_settings as _sps
+        max_av = max(ROTATE_MIN_AV, min(ROTATE_MAX_AV, _sps.angular_for(robot_ip)))
+    except Exception:
+        max_av = ROTATE_MAX_AV
+    timeout = max(timeout, math.pi / max_av + 3.0)
+
     start = time.time()
     last = None
     try:
@@ -2231,7 +2261,7 @@ def _rotate_in_place_impl(robot_ip: str, target_ori: float,
                             robot_ip, last, time.time() - start)
                 return True
             # 목표에 가까울수록 천천히 — 지나쳐서 되돌아오는 것을 막는다
-            av = max(ROTATE_MIN_AV, min(ROTATE_MAX_AV, abs(err) * 1.2))
+            av = max(ROTATE_MIN_AV, min(max_av, abs(err) * 1.2))
             _twist(robot_ip, 0.0, av if err > 0 else -av)
             time.sleep(ROTATE_PERIOD)
     except RuntimeError:

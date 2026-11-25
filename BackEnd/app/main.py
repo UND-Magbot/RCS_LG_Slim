@@ -129,6 +129,12 @@ def _apply_saved_speeds():
                 logging.getLogger(__name__).info(f"[startup] 속도 적용: {r.name} → {r.max_speed} m/s")
             except Exception:
                 logging.getLogger(__name__).warning(f"[startup] 속도 적용 실패: {r.name} ({r.ip_address})")
+            # 회전 속도 상한도 다시 넣는다 — 로봇을 재부팅하면 로봇 기본값(0.8)으로 돌아갈 수 있다
+            try:
+                from app.services import jack_service
+                jack_service.apply_angular_speed(r.ip_address)
+            except Exception:
+                logging.getLogger(__name__).warning(f"[startup] 회전 속도 적용 실패: {r.name} ({r.ip_address})")
     finally:
         db.close()
 

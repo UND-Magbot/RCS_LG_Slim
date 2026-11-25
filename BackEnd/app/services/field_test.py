@@ -154,18 +154,23 @@ def resolve_b2_poi(cfg: dict, robot_id: Optional[int]) -> Optional[int]:
 #                     stop 은 쓰지 않는다. 시간·출력은 Input 과 같게(10000 ms · 25).
 #     (처음 받은 주소 10.20.30.103/motor 는 로봇 안쪽 망이라 RC1 서버에서 닿지 않았다 — ping·80 실패 실측)
 #   {ip} 는 대상 로봇 IP 로 바뀐다. 명령을 바꾸려면 여기만 고치면 된다.
-#   duration_ms 는 여기 값이 아니라 **설정(conv_duration_ms)** 으로 덮어쓴다 — 콘솔 ✎ 설정에서 바로 변경.
+#
+# ★ 2026-11-26 명령 변경(사용자 제공) — 매거진(MGZ) 시퀀스. 시간·출력은 로봇 쪽 시퀀스가 정한다:
+#   MGZ IN : 클램프 open → 컨베이어 IN 12초 → 클램프 close   {"action":"in","axis":"mgz"}
+#   MGZ OUT: 클램프 open → 컨베이어 OUT 12초                  {"action":"out","axis":"mgz"}
+#   → 본문은 받은 그대로 보낸다(duration_ms·power 안 붙임). 콘솔의 시간·출력 설정 칸은 뺐다.
 EQUIP_COMMANDS = {
-    3: {"url": "http://{ip}:8090/conveyor/motor",
-        "body": {"action": "in", "axis": "conv", "duration_ms": 12000, "power": 25}},
-    4: {"url": "http://{ip}:8090/conveyor/motor",
-        "body": {"action": "out", "axis": "conv", "duration_ms": 12000, "power": 25}},
+    3: {"url": "http://{ip}:8090/conveyor/motor", "body": {"action": "in", "axis": "mgz"}},
+    4: {"url": "http://{ip}:8090/conveyor/motor", "body": {"action": "out", "axis": "mgz"}},
 }
+# 시퀀스가 도는 동안(약 12초 + 클램프) 로봇을 움직이지 않게 Job·Place 를 막는 시간(초).
+#   로봇 API 가 시퀀스 끝까지 기다렸다 답하는지, 바로 답하는지 모르므로 보낸 시각부터 센다.
+EQUIP_BUSY_SEC = 16
 CONV_MIN_MS = 500      # 설정 허용 범위 — 0 이나 실수로 큰 값이 들어가지 않게
 CONV_MAX_MS = 60000
 CONV_MIN_POWER = 1     # 출력 범위 — 컨베이어 쪽 상한 미확인, 0~100 단위로 가정 [추정]
 CONV_MAX_POWER = 100
-EQUIP_TIMEOUT = 8      # 초. LTE 지연까지 감안
+EQUIP_TIMEOUT = 30     # 초. 시퀀스(12초+클램프)가 끝날 때 답하는 경우까지 감안
 
 
 def equipment_command(robot_id: int, ip: str, button: int) -> str:
@@ -180,9 +185,6 @@ def equipment_command(robot_id: int, ip: str, button: int) -> str:
         raise RuntimeError(f"버튼 {button} 명령이 정해지지 않았습니다")
     url = cmd["url"].format(ip=ip)
     body = dict(cmd["body"])
-    cfg = load()
-    body["duration_ms"] = int(cfg.get("conv_duration_ms", DEFAULTS["conv_duration_ms"]))
-    body["power"] = int(cfg.get("conv_power", DEFAULTS["conv_power"]))
     logger.info(f"[field-test] 기구 동작 {button} 전송 — robot={robot_id} POST {url} {body}")
     r = requests.post(url, json=body, timeout=EQUIP_TIMEOUT)
     text = (r.text or "").strip().replace("\n", " ")[:120]
@@ -209,12 +211,15 @@ def run_equip(robot_id: int, button: int) -> tuple[bool, str]:
     why = _busy_reason(robot_id)
     if why:
         return False, f"이동 중에는 기구 동작을 할 수 없습니다 — {why}"
+    sent = time.time()
+    with _lock:   # 보내는 순간부터 Job·Place 를 막는다 (응답을 기다리는 동안 포함)
+        _eq[robot_id] = {"button": button, "result": "전송 중", "error": None, "at": sent, "sent": sent}
     try:
         msg = equipment_command(robot_id, robot.ip_address, button)
-        rec = {"button": button, "result": msg, "error": None, "at": time.time()}
+        rec = {"button": button, "result": msg, "error": None, "at": time.time(), "sent": sent}
     except Exception as e:
         logger.exception(f"[field-test] 기구 동작 {button} 실패 robot={robot_id}")
-        rec = {"button": button, "result": None, "error": str(e), "at": time.time()}
+        rec = {"button": button, "result": None, "error": str(e), "at": time.time(), "sent": None}
     with _lock:
         _eq[robot_id] = rec
     return (rec["error"] is None), (rec["error"] or "ok")
@@ -250,6 +255,10 @@ def _busy_reason(robot_id: int) -> Optional[str]:
         j = _jobs.get(robot_id)
         if j and not j.get("done"):
             return "버튼 1 이 진행 중입니다"
+        e = _eq.get(robot_id)
+        if e and e.get("sent") and time.time() - e["sent"] < EQUIP_BUSY_SEC:
+            left = int(EQUIP_BUSY_SEC - (time.time() - e["sent"])) + 1
+            return f"기구 동작 중입니다 (약 {left}초 뒤 가능)"
     with ds._workers_lock:
         w = ds._workers.get(robot_id)
         if w is not None and (w.thread is None or w.thread.is_alive()):

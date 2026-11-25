@@ -529,8 +529,6 @@
           </label>
           <label>버튼 3 이름 (기구) <input id="ft-l3" maxlength="40"></label>
           <label>버튼 4 이름 (기구) <input id="ft-l4" maxlength="40"></label>
-          <label>컨베이어 시간 (ms) — Input·Output 공통 <input id="ft-conv" type="number" min="500" max="60000" step="500"></label>
-          <label>컨베이어 출력 (power) — Input·Output 공통 <input id="ft-power" type="number" min="1" max="100" step="1"></label>
           <div class="btn-row">
             <button class="btn btn-ghost" id="ft-cancel">취소</button>
             <button class="btn btn-next" id="ft-save">저장</button>
@@ -3132,9 +3130,9 @@
       document.getElementById("ft-b3").textContent = c.b3_label;
       document.getElementById("ft-b4").textContent = c.b4_label;
       document.getElementById("ft-d1").textContent = "충전소 복귀 (경유지 경유) → 도킹";
-      const convMs = c.conv_duration_ms, convPw = c.conv_power;
-      document.getElementById("ft-d3").textContent = `컨베이어 in · ${convMs} ms · 출력 ${convPw} (로봇 8090 /conveyor/motor)`;
-      document.getElementById("ft-d4").textContent = `컨베이어 out · ${convMs} ms · 출력 ${convPw} (로봇 8090 /conveyor/motor)`;
+      // 2026-11-26 — 매거진 시퀀스 명령. 시간·출력은 로봇 쪽이 정한다(설정 칸 없음)
+      document.getElementById("ft-d3").textContent = "MGZ IN — 클램프 open → 컨베이어 IN 12초 → 클램프 close";
+      document.getElementById("ft-d4").textContent = "MGZ OUT — 클램프 open → 컨베이어 OUT 12초";
       const p = ft.pois.find(x => x.id === c.b2_poi_id);
       document.getElementById("ft-d2").textContent = c.b2_poi_id
         ? `${p ? p.name : "포인트 #" + c.b2_poi_id} 으로 이동 (${c.b2_mode === "direct" ? "직행" : "경유지 경유"})`
@@ -3189,8 +3187,6 @@
       document.getElementById("ft-mode").value = c.b2_mode || "route";
       document.getElementById("ft-l3").value = c.b3_label;
       document.getElementById("ft-l4").value = c.b4_label;
-      document.getElementById("ft-conv").value = c.conv_duration_ms;
-      document.getElementById("ft-power").value = c.conv_power;
       document.getElementById("ft-form").hidden = false;
     }
 
@@ -3223,8 +3219,6 @@
           b2_mode: document.getElementById("ft-mode").value,
           b3_label: document.getElementById("ft-l3").value,
           b4_label: document.getElementById("ft-l4").value,
-          conv_duration_ms: document.getElementById("ft-conv").value || 12000,
-          conv_power: document.getElementById("ft-power").value || 25,
           robot_id: ft.robotId,
         });
         document.getElementById("ft-form").hidden = true;

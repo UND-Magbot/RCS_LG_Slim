@@ -273,10 +273,26 @@ def _b1_worker(robot_id: int, ip: str, charger, approach, ev: threading.Event) -
     try:
         js._stop_flags.pop(ip, None)
         tgt = approach or charger
-        _set(robot_id, phase=f"충전소로 이동 중 ({tgt[0]})")
+        # 2026-11-25 — 접근 이동도 경유지(W)를 따른다 (사용자: "Job 눌렀을 때 경유지 안 찍고 간다").
+        #   버튼 2 와 같은 경로 계산(waypoint_route.plan). 예: T1 → W2 → W1 → C1-2 → C1-1.
+        #   경로를 못 만들거나 코앞이면 종전처럼 standard 한 번.
+        move_type, extra = "standard", {}
+        try:
+            from app.services import waypoint_route
+            xy = ds._current_xy(ip)
+            robot = ds._load_robot(robot_id)
+            area_id = int(robot.area_id) if (robot and robot.area_id) else None
+            if xy is not None:
+                move_type, extra = waypoint_route.plan(area_id, xy[0], xy[1], tgt[1], tgt[2])
+        except Exception as e:
+            logger.warning(f"[field-test] 버튼 1 경유지 경로 계산 실패 — 직행: {e}")
+            move_type, extra = "standard", {}
+        _set(robot_id, phase=f"충전소로 이동 중 ({tgt[0]}"
+                            + (", 경유지 경유)" if extra.get("route_coordinates") else ")"))
         mv = js.robot_post(ip, "/chassis/moves", {
-            "creator": "rcs", "type": "standard",
+            "creator": "rcs", "type": move_type,
             "target_x": tgt[1], "target_y": tgt[2], "target_ori": tgt[3],
+            **extra,
         })
         st = _wait_move(ip, mv.get("id"), MOVE_TIMEOUT, ev)
         if st != "succeeded":

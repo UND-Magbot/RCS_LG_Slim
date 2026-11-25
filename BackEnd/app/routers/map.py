@@ -143,7 +143,13 @@ def _update_robots_area(db: Session, area_id: str):
 # 기종이 바뀌면 CHARGER_BEHIND_POI 를 다시 재야 한다. 줄자 없이 구하는 법:
 #   |GET /device/info → robot.charge_contact.pose_2d[1]| + 0.099(충전독 두께) + C1↔로봇 오차
 #   S300: 0.369 + 0.099 + 0.083 = 0.551
-CHARGER_BEHIND_POI = 0.55  # C1 → 충전독 본체 (yaw 반대 방향). 로봇 오버레이 등록용
+#
+# ★ 2026-11-26 RC1 서버(S600 crawler_heavy) 실측 — 도킹 상태에서
+#   GET /services/query_pose/charger_pose → 충전독 (1.280, 7.685) · C1 (0.880, 8.252) → **0.694 m** (옆 2.4 cm)
+#   식으로도 0.503(접점) + 0.099 + 0.096 = 0.698. S300 값 0.55 를 그대로 쓰면 로봇이 아는 충전기가
+#   실제보다 14.6 cm 앞에 놓여, 도킹 9번 중 1번 충전기를 못 찾고(charger_pose 0,0) 앞에서 멈췄다.
+#   ⚠️ 이 값은 기종별이다. RC1 서버(S600 전용) 브랜치에서만 0.69. 현장(longjack)·S300 은 0.55.
+CHARGER_BEHIND_POI = 0.69  # C1 → 충전독 본체 (yaw 반대 방향). 로봇 오버레이 등록용 — RC1(S600) 실측
 DOCK_POSE_OFFSET = 0.0     # C1 = 로봇 도킹 위치로 본다. 남는 8.3cm 는 라이다가 보정하는 범위
 
 

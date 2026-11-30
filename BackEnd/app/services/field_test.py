@@ -450,12 +450,30 @@ def _b1_worker(robot_id: int, ip: str, charger, approach, ev: threading.Event) -
             move_type, extra = "standard", {}
         _set(robot_id, phase=f"충전소로 이동 중 ({tgt[0]}"
                             + (", 경유지 경유)" if extra.get("route_coordinates") else ")"))
-        mv = js.robot_post(ip, "/chassis/moves", {
-            "creator": "rcs", "type": move_type,
-            "target_x": tgt[1], "target_y": tgt[2], "target_ori": tgt[3],
-            **extra,
-        })
-        st = _wait_move(ip, mv.get("id"), MOVE_TIMEOUT, ev)
+        # ★ 2026-11-30 — 안전거리 장애물 정지(이동 일시정지)로 취소되면, 장애물이 비킬 때까지
+        #   기다렸다가 **현재 위치부터 자른 경로**로 다시 보낸다(경로 이탈 없이 장애물 앞에서 대기).
+        #   종전엔 취소 = 실패로 끝났다. 사용자 정지(ev)는 그대로 즉시 끝낸다.
+        while True:
+            mv = js.robot_post(ip, "/chassis/moves", {
+                "creator": "rcs", "type": move_type,
+                "target_x": tgt[1], "target_y": tgt[2], "target_ori": tgt[3],
+                **extra,
+            })
+            st = _wait_move(ip, mv.get("id"), MOVE_TIMEOUT, ev)
+            if st != "cancelled" or not js.safety_is_held(ip, include_recent=True):
+                break
+            _set(robot_id, phase="장애물 감지 — 정지 대기")
+            while js.safety_is_held(ip) and not ev.is_set():
+                time.sleep(POLL_SEC)
+            if ev.is_set():
+                st = "stopped"
+                break
+            p = _read_pose(ip)
+            if p is not None and extra.get("route_coordinates"):
+                from app.services.waypoint_route import trim_route
+                extra = dict(extra, route_coordinates=trim_route(extra["route_coordinates"], p[0], p[1]))
+            _set(robot_id, phase=f"충전소로 이동 중 ({tgt[0]}, 장애물 해제 후 재개)")
+            logger.info(f"[field-test] 버튼 1 장애물 해제 — 이동 재개 robot={robot_id}")
         if st != "succeeded":
             _set(robot_id, phase="중단", error=f"충전소 접근 이동 미완료 ({st})", done=True)
             return

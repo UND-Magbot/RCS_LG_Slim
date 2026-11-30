@@ -800,11 +800,28 @@ def _release(ip: str, zone: str) -> None:
     """걸어둔 속도 제약을 푼다. 어떤 경로로 빠져나가든 반드시 거쳐야 한다.
 
     이동 명령은 애초에 건드리지 않으므로 속도만 되돌리면 된다.
+    ★ 2026-11-30 — RED 를 이동 일시정지로 건 경우(속도 0 거부 로봇)는 일시정지도 푼다.
+      연결이 끊긴 채 일시정지가 남으면 작업이 영영 멈춰 있게 된다.
     """
     try:
         _set_speed(ip, _base_speed(ip))
     except Exception:
         pass
+    _unhold(ip)
+
+
+# 속도 0 을 거부한 로봇 — 다음 RED 부터는 0 을 시도하지 않고 바로 이동 일시정지로 세운다.
+#   (S600: HTTP 500, 2026-11-25·11-30 실측. longjack 은 0 을 받는다 — 2026-09-07)
+_ZERO_REJECTED: dict[str, bool] = {}
+
+
+def _unhold(ip: str) -> None:
+    """이 모듈이 건 이동 일시정지를 푼다. 걸지 않았으면 아무것도 안 한다."""
+    try:
+        from app.services import jack_service as _js
+        _js.safety_release(ip)
+    except Exception as e:
+        logger.warning(f"[safety] {ip} 일시정지 해제 실패: {e}")
 
 
 def _raise_static_alert(ip: str, dist: Optional[float], secs: float) -> None:
@@ -873,6 +890,7 @@ def _worker(ip: str) -> None:
             last_confirm_log = 0.0
             slow_now = 0.0           # 지금 걸어둔 서행 속도 (C안 계단)
             ramp_v = 0.0             # 복구 램프 진행 중인 속도 (0 = 램프 아님)
+            held = False             # RED 를 '이동 일시정지'로 걸었나 (속도 0 거부 로봇, 2026-11-30)
             alerted = 0.0            # 알림 이력을 마지막으로 남긴 시각
             last_wall_log = 0.0
             front = 0.379        # 자기 앞끝. /robot_model 오면 갱신된다
@@ -1011,6 +1029,9 @@ def _worker(ip: str) -> None:
                         if (zone in (YELLOW, RED) or ramp_v) and not _set_speed(
                                 ip, _base_speed(ip)):
                             continue          # 해제 실패 — 존을 바꾸지 않고 다음 틱 재시도
+                        if held:              # 2026-11-30 — 일시정지로 세워 둔 채 작업지점에 들어가지 않게
+                            _unhold(ip)
+                            held = False
                         logger.info(f"[safety] {ip} 작업지점 {nw[1]} 근처"
                                     f"({nw[0]:.2f} m ≤ {skip_r:.2f}) — 판정 제외")
                         zone = SKIP
@@ -1069,7 +1090,9 @@ def _worker(ip: str) -> None:
                 # 걸어둔 속도를 주기적으로 다시 보낸다.
                 # 전이할 때 한 번만 보내면 ① POST 실패 ② 콘솔 속도 슬라이더가
                 # 덮어쓰는 경우에 "화면엔 정지, 실제로는 주행" 이 된다.
-                if zone in (YELLOW, RED) and now - last_speed_sent >= SPEED_REASSERT_SEC:
+                # ※ RED 를 이동 일시정지로 건 경우(held)는 다시 보낼 속도가 없다 — 거부되는 0 을 계속 쏘지 않는다.
+                if (zone in (YELLOW, RED) and not (zone == RED and held)
+                        and now - last_speed_sent >= SPEED_REASSERT_SEC):
                     # 서행은 **지금 걸어둔 계단값**을 다시 보낸다. 설정값(slow_speed)을
                     # 보내면 계단으로 내려둔 속도가 매 3초마다 0.3 으로 되돌아간다.
                     if _set_speed(ip, RED_SPEED if zone == RED
@@ -1181,8 +1204,10 @@ def _worker(ip: str) -> None:
                     #   예전에는 여기서 아무것도 안 해서, 한 번 건 서행 속도가
                     #   존을 벗어날 때까지 그대로였다.
                     if zone == YELLOW:
-                        spd = slow_speed_for(edge, slow_now,
-                                             float(cfg["slow_speed"]))
+                        # ★ 2026-11-30 — 서행 계단값이 원래 속도보다 크면 원래 속도로 묶는다.
+                        #   종전엔 설정 속도 0.3 인 로봇에 "서행 0.5" 를 보내 오히려 빨라졌다(RC1 실측).
+                        spd = min(slow_speed_for(edge, slow_now,
+                                                 float(cfg["slow_speed"])), _base_speed(ip))
                         if abs(spd - slow_now) > 1e-6 and _set_speed(ip, spd):
                             logger.info(f"[safety] {ip} 서행 단계 {slow_now:.2f} → "
                                         f"{spd:.2f} m/s (앞 {edge:.2f} m)")
@@ -1196,7 +1221,21 @@ def _worker(ip: str) -> None:
                 #   실패했는데 존만 바꾸면 화면엔 "정지" 인데 로봇은 그대로 달린다.
                 #   실패하면 존을 그대로 두고 다음 틱(약 0.6초)에 다시 시도한다.
                 if want == RED:
-                    if not _set_speed(ip, RED_SPEED):
+                    # ★ 2026-11-30 — 속도 0 을 거부하는 로봇(S600)은 **이동 일시정지**로 세운다.
+                    #   한 번 거부되면 기억해 두고(_ZERO_REJECTED) 다음부터 바로 일시정지로 간다.
+                    #   일시정지 = 현재 이동 취소 + 플래그 → 장애물이 비키면 safe_move 가
+                    #   현재 위치부터 자른 경로로 같은 이동을 다시 보낸다(경로 이탈 없음).
+                    stopped = False
+                    if not _ZERO_REJECTED.get(ip):
+                        stopped = _set_speed(ip, RED_SPEED)
+                        if not stopped:
+                            _ZERO_REJECTED[ip] = True
+                            logger.warning(f"[safety] {ip} 속도 0 거부 — 이동 일시정지로 정지한다")
+                    if not stopped:
+                        from app.services import jack_service as _js
+                        stopped = _js.safety_hold(ip)
+                        held = held or stopped
+                    if not stopped:
                         if now - last_speed_fail_log > 5:
                             logger.warning(f"[safety] {ip} 정지 적용 실패 — "
                                            f"존 유지({zone}) 후 재시도")
@@ -1220,11 +1259,14 @@ def _worker(ip: str) -> None:
                     ramp_v = 0.0        # 정지는 램프와 무관하게 즉시
                     logger.warning(
                         f"[safety] {ip} ★ RED — 앞 {edge:.2f} m 정지"
+                        f"{'(이동 일시정지)' if held else ''}"
                         f" | 로봇({px_e:.2f},{py_e:.2f}) 앞끝{front:.3f}"
                         f" 포즈나이{age:.2f}s 속도{fwd_speed:+.2f}{where}")
                 elif want == YELLOW:
                     # 거리별 계단 속도 (C안). 계단 계산이 실패하면 설정값 폴백.
-                    spd = slow_speed_for(edge, None, float(cfg["slow_speed"]))
+                    # ★ 2026-11-30 — 원래 속도보다 크면 원래 속도로 묶는다 (서행이 가속이 되지 않게)
+                    spd = min(slow_speed_for(edge, None, float(cfg["slow_speed"])),
+                              _base_speed(ip))
                     if not _set_speed(ip, spd):
                         if now - last_speed_fail_log > 5:
                             logger.warning(f"[safety] {ip} 서행 적용 실패 — "
@@ -1254,6 +1296,11 @@ def _worker(ip: str) -> None:
                     else:
                         logger.info(f"[safety] {ip} 해제 — 속도 복구 {base} m/s")
 
+                # RED 를 벗어나면(서행·해제) 이 기능이 건 일시정지를 푼다 → 이동 재개.
+                #   속도는 위에서 이미 서행값/복구 시작값으로 걸어 두었다.
+                if want != RED and held:
+                    _unhold(ip)
+                    held = False
                 zone = want
                 last_speed_sent = now
                 _set_state(ip, zone, edge)

@@ -634,6 +634,36 @@ def _finish(seg: list[dict], sx: float, sy: float,
     }
 
 
+def trim_route(coords: str, x: float, y: float) -> str:
+    """경유지 좌표열에서 **이미 지나온 부분을 잘라** 현재 위치부터 다시 시작하게 한다 (2026-11-30).
+
+    왜 — 장애물 정지(이동 취소) 뒤 같은 이동을 다시 보낼 때, 처음 좌표열을 그대로 주면
+    로봇이 경로 **첫 점(출발점)** 으로 되돌아가려 하거나 `401 트랙 시작점에서 너무 멀리 있음`
+    으로 실패한다. 현재 위치에서 가장 가까운 구간을 찾아 그 구간의 끝점부터 이어 붙인다.
+      예) 출발 → C2-2 → W1 → W2 → T1 에서 W1~W2 사이에 멈췄으면  현재 → W2 → T1
+    좌표열이 이상하면 원래 값을 그대로 돌려준다(주행을 막지 않는다).
+    """
+    try:
+        v = [float(s) for s in str(coords).split(",")]
+        pts = list(zip(v[0::2], v[1::2]))
+        if len(pts) < 2:
+            return coords
+        best_i, best_d = 0, float("inf")
+        for i in range(len(pts) - 1):
+            (ax, ay), (bx, by) = pts[i], pts[i + 1]
+            dx, dy = bx - ax, by - ay
+            L2 = dx * dx + dy * dy
+            t = 0.0 if L2 < 1e-9 else max(0.0, min(1.0, ((x - ax) * dx + (y - ay) * dy) / L2))
+            d = math.hypot(ax + t * dx - x, ay + t * dy - y)
+            if d < best_d:
+                best_i, best_d = i, d
+        rest = pts[best_i + 1:]
+        out = [(x, y)] + rest
+        return ",".join(f"{px:.4f},{py:.4f}" for px, py in out)
+    except Exception:
+        return coords
+
+
 def plan(area_id: Optional[int], sx: float, sy: float,
          tx: float, ty: float) -> tuple[str, dict]:
     """`(move_type, create_move 추가 인자)` 를 만든다.

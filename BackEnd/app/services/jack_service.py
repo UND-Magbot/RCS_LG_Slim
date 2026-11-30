@@ -378,6 +378,54 @@ def pause_robot_job(robot_ip: str):
     logger.info(f"[pause] {robot_ip} 일시정지")
 
 
+# ── 장애물 정지(이동 일시정지) — 속도 0 을 거부하는 로봇용 (2026-11-30, RC1·S600) ──
+#   S600 은 `max_forward_velocity = 0` 을 HTTP 500 으로 거부한다(2026-11-25·11-30 실측).
+#   그래서 안전거리 RED 의 "속도 0" 정지가 동작하지 않았다. 대신 **현재 이동을 취소하고
+#   일시정지 플래그**를 건다 → safe_move 가 재개될 때까지 기다렸다가 같은 이동을
+#   (현재 위치부터 자른 경로로) 다시 보낸다. 장애물 앞에서 서서 기다리는 동작이 된다.
+#   사용자가 이미 일시정지해 둔 상태면 플래그는 건드리지 않는다(해제도 하지 않는다).
+_safety_held: dict[str, bool] = {}
+
+
+def safety_hold(robot_ip: str) -> bool:
+    """장애물 정지 — 현재 이동 취소 + 일시정지. 취소 명령이 로봇에 들어가면 True."""
+    if not _paused_flags.get(robot_ip):
+        _paused_flags[robot_ip] = True
+        _safety_held[robot_ip] = True
+    try:
+        cancel_current_move(robot_ip)
+        ok = True
+    except Exception as e:
+        # 404 = 지금 이동이 없음 — 이미 서 있으므로 정지로 본다
+        ok = "404" in str(e)
+        if not ok:
+            logger.warning(f"[safety-hold] {robot_ip} 이동 취소 실패: {e}")
+    update_job_status(robot_ip, message="장애물 감지 — 정지 대기")
+    logger.warning(f"[safety-hold] {robot_ip} 장애물 정지 — 이동 일시정지")
+    return ok
+
+
+def safety_release(robot_ip: str) -> None:
+    """장애물 정지 해제 — 이 기능이 건 일시정지만 푼다. safe_move 가 이동을 다시 보낸다."""
+    if _safety_held.pop(robot_ip, False):
+        _paused_flags.pop(robot_ip, None)
+        _safety_released_at[robot_ip] = time.time()
+        update_job_status(robot_ip, message="장애물 해제 — 주행 재개")
+        logger.info(f"[safety-hold] {robot_ip} 장애물 해제 — 주행 재개")
+
+
+# 해제가 너무 빨라(장애물이 1초 안에 비킴) 기다리는 쪽이 '취소' 결과를 해제 뒤에 읽는 경우가 있다.
+# 그 취소도 장애물 정지 때문이었다고 보도록 해제 시각을 잠깐 기억한다.
+_safety_released_at: dict[str, float] = {}
+SAFETY_RECENT_SEC = 5.0
+
+
+def safety_is_held(robot_ip: str, include_recent: bool = False) -> bool:
+    if _safety_held.get(robot_ip):
+        return True
+    return include_recent and (time.time() - _safety_released_at.get(robot_ip, 0.0) < SAFETY_RECENT_SEC)
+
+
 def resume_robot_job(robot_ip: str):
     """일시정지 해제 — 이전에 cancel 된 이동은 safe_move 가 자동 재시도."""
     _paused_flags.pop(robot_ip, None)
@@ -580,6 +628,22 @@ def safe_move(ip: str, move_type: str, target_x: float, target_y: float,
         _check_stop(ip)
         _wait_if_paused(ip)
         attempt += 1
+        # ★ 2026-11-30 — 다시 보낼 때는 경유지 좌표열을 **현재 위치부터** 자른다.
+        #   장애물 정지(이동 취소) 뒤 재개하거나 실패 후 재시도할 때, 처음 좌표열을 그대로 주면
+        #   로봇이 출발점으로 되돌아가거나 401(트랙 시작점에서 너무 멂)로 실패한다.
+        if attempt > 1 and extra.get("route_coordinates"):
+            try:
+                from app.routers.map import _read_tracked_pose
+                from app.services.waypoint_route import trim_route
+                p = _read_tracked_pose(ip, timeout=3.0)
+                if p and p.get("position"):
+                    extra = dict(extra)
+                    extra["route_coordinates"] = trim_route(
+                        extra["route_coordinates"], float(p["position"][0]), float(p["position"][1]))
+                    logger.info(f"[safe_move] {ip} 재발행 — 경로를 현재 위치부터 자름: "
+                                f"{extra['route_coordinates']}")
+            except Exception as e:
+                logger.warning(f"[safe_move] {ip} 경로 자르기 실패(원래 경로로 재발행): {e}")
         # 1) 이동 명령 발행
         try:
             move_id = create_move(ip, move_type, target_x, target_y, target_ori, **extra)
@@ -621,7 +685,9 @@ def safe_move(ip: str, move_type: str, target_x: float, target_y: float,
             return result
         if state == "cancelled":
             # paused/resumed 로 인한 cancel — 재개 후 같은 이동 재시도
-            if result.get("_paused_cancel") or _paused_flags.get(ip):
+            # (2026-11-30) 안전거리 장애물 정지가 막 풀린 경우의 취소도 같은 이동을 이어 간다
+            if (result.get("_paused_cancel") or _paused_flags.get(ip)
+                    or safety_is_held(ip, include_recent=True)):
                 logger.info(f"[safe_move] {ip} pause/resume 으로 cancel — 같은 이동 재시도")
                 _wait_if_paused(ip)
                 _check_stop(ip)

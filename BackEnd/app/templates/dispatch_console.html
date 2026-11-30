@@ -993,10 +993,25 @@
             <span class="tn-val" id="tn-tol-val">-</span>
           </div>
           <div class="tn-desc">
-            경로선에서 <b>얼마나 벗어나도 되는지</b>(m). <b>0</b> 이면 선을 정확히 따르고
+            경로선에서 <b>얼마나 벗어나도 되는지</b>(m). <b>0 으로 두세요</b> — 선을 정확히 따르고
             장애물 앞에서 멈춥니다(LG 요구).<br>
-            ⚠️ 올리면 사람이 앞을 막아도 <b>비켜 갈 수 있습니다.</b> 올린 뒤에는 반드시
-            막아서 서는지 확인하세요. 로봇 반폭이 0.5 m 라 0.3 m 로는 못 비킵니다.
+            ⚠️ 2026-11-30 S600 실측 — 0 보다 크면 크기와 상관없이 막혔을 때 <b>스스로 돌아서 피해 갑니다</b>
+            (0.05 에서 95 cm). 직선 흔들림을 줄이려면 아래 <b>평소 주행 허용치</b>를 쓰세요.
+          </div>
+
+          <div class="tn-row">
+            <div class="tn-name">평소 주행<br>허용치</div>
+            <input type="range" id="tn-cruise" min="0" max="0.2" step="0.01" class="tn-input">
+            <span class="tn-val" id="tn-cruise-val">-</span>
+          </div>
+          <div class="tn-desc">
+            <b>앞이 비었을 때만</b> 쓰는 허용치(m). <b>권장 0.05</b>, 0 = 끔.
+            서버 안전존이 앞에 뭔가를 보면(서행·정지·작업지점 근처) <b>즉시 0 으로 바꿔 탑니다</b>
+            (로봇은 멈추지 않음). 안전존이 꺼져 있으면 적용되지 않습니다.<br>
+            2026-11-30 S600 실측(W1↔W2 직선) — 0 에서는 13초에 좌우 보정 평균 8.8회, 0.05 에서 3.2회.
+            0.04~0.09 는 차이 없음.<br>
+            ⚠️ 안전존이 못 보는 물체(감지 띠 밖·맵 벽 취급·갑자기 끼어듦)는 이 값이 켜진 동안
+            로봇이 비켜 지나갈 수 있습니다(실측 7 cm).
           </div>
         </div>
 
@@ -2359,6 +2374,12 @@
           t === 0 ? "0 (엄격)" : t.toFixed(2);
         document.getElementById("tn-strict").value = (d.strict_route === false) ? "0" : "1";
         document.getElementById("tn-mvtype").value = d.route_move_type || "along_given_route";
+        const c = Number(d.cruise_tolerance ?? 0);
+        const ce = document.getElementById("tn-cruise");
+        if (ce) {
+          ce.value = c;
+          document.getElementById("tn-cruise-val").textContent = c === 0 ? "0 (끔)" : c.toFixed(2);
+        }
       } catch (e) { /* 못 읽어도 화면은 열려야 한다 */ }
     }
 
@@ -2441,6 +2462,17 @@
       tol.onchange = () => tnSaveDrive(
         { detour_tolerance: Number(tol.value) },
         "경로 이탈 허용치 " + Number(tol.value).toFixed(2) + " m");
+
+      const cruise = document.getElementById("tn-cruise");
+      if (cruise) {
+        cruise.oninput = () => {
+          const c = Number(cruise.value);
+          document.getElementById("tn-cruise-val").textContent = c === 0 ? "0 (끔)" : c.toFixed(2);
+        };
+        cruise.onchange = () => tnSaveDrive(
+          { cruise_tolerance: Number(cruise.value) },
+          "평소 주행 허용치 " + Number(cruise.value).toFixed(2) + " m");
+      }
 
       document.getElementById("tn-strict").onchange = (e) => tnSaveDrive(
         { strict_route: e.target.value === "1" },

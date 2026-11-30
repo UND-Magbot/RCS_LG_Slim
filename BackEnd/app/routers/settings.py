@@ -460,8 +460,20 @@ def put_poi_labels(payload: dict[str, PoiLabelItem]):
 #
 #   ⚠️ 켜면 **못 가는 상황에서 안 간다.** 주행이 막히면 로그의
 #      `[route] 경로를 만들 수 없다` 를 보고 경유지를 보강할 것.
+#
+# cruise_tolerance — **앞이 빈 평소 주행**에서만 쓰는 이탈 허용치(m). 0 = 기능 끔(기본).
+#   ★ 2026-11-30 S600(.105) 실측 — 상세는 docs/S600_조향_평소허용치.md
+#     · detour_tolerance 0 → 직선에서 13초에 좌우 보정 평균 8.8회(미세 S자, 상단 기구물 휘청임)
+#     · 0.04~0.09 → 3회 안팎(0.05: 3.2회). 0.01 은 0 과 같음
+#     · 그런데 0 보다 크면 **크기와 상관없이** 막혔을 때 로봇이 스스로 돌아서 피해 간다(0.05 에서 95 cm)
+#   그래서 둘을 나눈다 — 출발은 cruise_tolerance 로, 안전존이 앞을 감지하면(서행·정지·
+#   작업지점 근처) **즉시 허용치 0 명령으로 갈아타고**, 앞이 비면 되돌린다
+#   (safety_zone._tol_guard, jack_service.preempt_move — 갈아탈 때 로봇은 멈추지 않는다).
+#   ⚠️ 서버 안전존이 못 보는 장애물(감지 띠 밖, 맵 벽으로 처리된 것, 0.7초보다 빨리 끼어든
+#      것)은 평소 허용치 상태에서 로봇이 비켜 갈 수 있다. 안전존이 꺼져 있으면 적용하지 않는다.
 _DEFAULT_DRIVE = {
     "detour_tolerance": 0.0,
+    "cruise_tolerance": 0.0,
     "route_move_type": "along_given_route",
     "strict_route": True,
 }
@@ -476,12 +488,14 @@ def get_drive_settings() -> dict:
 
 class DriveSettings(BaseModel):
     detour_tolerance: float = Field(..., ge=0.0, le=1.0)
+    cruise_tolerance: float = Field(0.0, ge=0.0, le=0.2)
     route_move_type: Literal["standard", "along_given_route"] = "along_given_route"
     strict_route: bool = True
 
 
 class DriveSettingsUpdate(BaseModel):
     detour_tolerance: float | None = Field(None, ge=0.0, le=1.0)
+    cruise_tolerance: float | None = Field(None, ge=0.0, le=0.2)
     route_move_type: Literal["standard", "along_given_route"] | None = None
     strict_route: bool | None = None
 
@@ -508,8 +522,10 @@ def update_drive(payload: DriveSettingsUpdate):
     # 안전과 닿은 값이라 바뀐 내용을 기존값과 같이 남긴다
     logger.warning(
         "[settings] 주행 설정 변경: detour_tolerance %.2f → %.2f m · "
+        "cruise_tolerance %.2f → %.2f m · "
         "이동종류 %s → %s · 경로강제 %s → %s"
         % (before["detour_tolerance"], merged["detour_tolerance"],
+           float(before.get("cruise_tolerance", 0)), float(merged.get("cruise_tolerance", 0)),
            before.get("route_move_type"), merged.get("route_move_type"),
            before.get("strict_route"), merged.get("strict_route")))
     return DriveSettings(**merged)

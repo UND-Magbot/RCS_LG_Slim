@@ -536,8 +536,11 @@ def _current_move(ip: str, cache: dict) -> tuple[str, bool]:
             d = r.json()
             cache["type"] = str(d.get("type") or "").lower()
             cache["moving"] = str(d.get("state") or "").lower() == "moving"
+            cache["id"] = d.get("id")                              # _tol_guard 용
+            cache["routed"] = bool(d.get("route_coordinates"))
         else:
             cache["type"], cache["moving"] = "", False
+            cache["id"], cache["routed"] = None, False
     except Exception:
         pass          # 실패하면 직전 값을 그대로 쓴다
     cache["t"] = now
@@ -815,6 +818,54 @@ def _release(ip: str, zone: str) -> None:
 _ZERO_REJECTED: dict[str, bool] = {}
 
 
+# ══════════════════════════════════════════════════════════════════
+#  평소 주행 허용치 ↔ 0 갈아타기 (2026-11-30) — docs/S600_조향_평소허용치.md
+#
+#  waypoint_route 가 경유지 이동을 cruise_tolerance(권장 0.05)로 내보내면, 여기서
+#  **앞에 뭔가 잡히는 순간(YELLOW·RED·작업지점 SKIP) 허용치 0 명령으로 갈아태운다.**
+#  앞이 다시 비면(CLEAR) cruise 로 되돌린다. 갈아탈 때 로봇은 멈추지 않는다
+#  (jack_service.preempt_move 주석의 실측). safe_move 쪽은 wait_move 가 새 id 를 따라간다.
+#
+#  왜 — 허용치 0 은 직선에서 미세 S자(13초 평균 8.8번 보정), 0 초과는 막히면 스스로 회피.
+#  둘의 좋은 점만 쓰려는 것. cruise_tolerance 가 0 이면(기본) 아무것도 하지 않는다.
+TOL_GUARD_MIN_SEC = 1.0      # 같은 로봇에 갈아타기 명령을 이보다 자주 보내지 않는다
+
+
+def _tol_guard(ip: str, zone: str, mc: dict, st: dict) -> None:
+    """지금 존에 맞게 이동 허용치를 맞춘다. `mc` = _current_move 캐시, `st` = 이 로봇 상태."""
+    try:
+        from app.services import waypoint_route
+        cruise = waypoint_route.cruise_tolerance()
+    except Exception:
+        return
+    if cruise <= 0:
+        st.pop("tight", None)
+        return
+    if not mc.get("moving") or mc.get("type") != "along_given_route" or not mc.get("routed"):
+        return
+    now = time.time()
+    if now - st.get("t", 0.0) < TOL_GUARD_MIN_SEC:
+        return
+    mid = mc.get("id")
+    from app.services import jack_service
+    if zone != CLEAR and st.get("tight") != mid:
+        st["t"] = now
+        new = jack_service.preempt_move(ip, 0.0)
+        if new:
+            st["tight"] = new
+            mc["id"] = new
+            logger.info(f"[safety] {ip} 앞 감지({zone}) — 허용치 0 명령으로 갈아탐 "
+                        f"move#{mid} → #{new}")
+    elif zone == CLEAR and st.get("tight") is not None and st.get("tight") == mid:
+        st["t"] = now
+        new = jack_service.preempt_move(ip, cruise)
+        if new:
+            st["tight"] = None
+            mc["id"] = new
+            logger.info(f"[safety] {ip} 앞이 비었다 — 평소 허용치 {cruise:.2f} m 로 되돌림 "
+                        f"move#{mid} → #{new}")
+
+
 def _unhold(ip: str) -> None:
     """이 모듈이 건 이동 일시정지를 푼다. 걸지 않았으면 아무것도 안 한다."""
     try:
@@ -881,6 +932,7 @@ def _worker(ip: str) -> None:
             turn_rate = 0.0      # 회전 각속도(rad/s) — 회전 중엔 RED 을 걸지 않는다
             fwd_speed = 0.0      # 전진 속도(m/s) — 낡은 포즈를 이만큼 앞으로 밀어 보정
             move_cache: dict = {}
+            tol_state: dict = {}     # 허용치 갈아타기 상태 (_tol_guard)
             poi_cache: dict = {}     # 작업지점 좌표 캐시 (POI_REFRESH_SEC)
             area_cache: dict = {}    # 이 로봇의 area_id 캐시 (맵 벽 대조용)
             last_speed_sent = 0.0    # 걸어둔 속도를 마지막으로 보낸 시각
@@ -1039,6 +1091,9 @@ def _worker(ip: str) -> None:
                         slow_now = 0.0
                         ramp_v = 0.0
                     _set_state(ip, SKIP, None, poi=nw[1])
+                    # 작업지점 근처는 판정을 쉬므로 회피 여지를 남기지 않는다 — 허용치 0
+                    _current_move(ip, move_cache)
+                    _tol_guard(ip, SKIP, move_cache, tol_state)
                     continue
                 if zone == SKIP:
                     logger.info(f"[safety] {ip} 작업지점 벗어남 — 판정 재개")
@@ -1046,6 +1101,7 @@ def _worker(ip: str) -> None:
                     _set_state(ip, CLEAR, None)
 
                 action, moving = _current_move(ip, move_cache)
+                _tol_guard(ip, zone, move_cache, tol_state)
 
                 # 자기가 든 랙을 장애물로 잡지 않도록, 무시 범위를 현재 풋프린트에서 뽑는다.
                 # 고정값(near_min)만 쓰면 랙을 들었을 때 랙 앞끝이 그 밖으로 나와
@@ -1303,6 +1359,9 @@ def _worker(ip: str) -> None:
                     held = False
                 zone = want
                 last_speed_sent = now
+                # 존이 바뀐 바로 그 틱에 허용치도 맞춘다 (다음 틱까지 기다리지 않는다)
+                tol_state["t"] = 0.0
+                _tol_guard(ip, zone, move_cache, tol_state)
                 _set_state(ip, zone, edge)
 
         except (WebSocketException, OSError) as e:

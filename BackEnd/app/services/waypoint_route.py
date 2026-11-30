@@ -83,6 +83,22 @@ class RouteUnavailable(RuntimeError):
     """
 
 
+def cruise_tolerance() -> float:
+    """앞이 빈 평소 주행 허용치(m). 0 이면 기능 끔. **안전존이 꺼져 있으면 0.**
+
+    앞에 장애물이 보이면 안전존이 허용치 0 명령으로 갈아태우는 것까지가 한 세트라,
+    안전존 없이 이 값만 쓰면 막혔을 때 로봇이 스스로 회피한다(2026-11-30 실측).
+    근거는 routers/settings.py `cruise_tolerance` 주석, docs/S600_조향_평소허용치.md.
+    """
+    try:
+        from app.routers.settings import get_drive_settings, get_safety_settings
+        if not get_safety_settings().get("enabled", False):
+            return 0.0
+        return max(0.0, float(get_drive_settings().get("cruise_tolerance", 0.0)))
+    except Exception:
+        return 0.0
+
+
 def _route_move_type() -> str:
     try:
         from app.routers.settings import get_drive_settings
@@ -625,6 +641,11 @@ def _finish(seg: list[dict], sx: float, sy: float,
     coords += [f"{tx:.4f}", f"{ty:.4f}"]
 
     _tol = _detour_tolerance()
+    # 평소 주행 허용치가 켜져 있으면 그걸로 출발한다 — 앞에 뭔가 잡히면 안전존이 0 으로
+    # 갈아태운다(safety_zone._tol_guard). 안전존이 꺼져 있으면 cruise_tolerance() 가 0 이다.
+    _cruise = cruise_tolerance()
+    if _cruise > 0:
+        _tol = _cruise
     _mv = _route_move_type()
     logger.info("[route] 경유지 경로 %s → 목표(%.2f, %.2f) · %s · 이탈허용 %.2f m",
                 "→".join(names), tx, ty, _mv, _tol)

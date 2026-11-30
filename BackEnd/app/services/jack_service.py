@@ -426,6 +426,61 @@ def safety_is_held(robot_ip: str, include_recent: bool = False) -> bool:
     return include_recent and (time.time() - _safety_released_at.get(robot_ip, 0.0) < SAFETY_RECENT_SEC)
 
 
+# ── 달리는 중 허용치 갈아타기 (2026-11-30) ──────────────────────────
+#   새 이동 명령을 **취소 없이** POST 하면 로봇은 이전 명령을 스스로 cancelled 로 끝내고
+#   새 명령으로 **멈추지 않고** 이어 간다(.105 실측: 전환 전후 21~42 cm/s 유지, 방향 ±1°).
+#   안전존이 이걸로 detour_tolerance 를 바꾼다 — 평소 cruise_tolerance, 장애물 근처 0.
+#   wait_move 는 이전 id 가 cancelled 로 끝나면 이 표를 보고 새 id 로 갈아타서 기다린다.
+_move_replaced: dict[str, dict[int, int]] = {}
+
+
+def preempt_move(robot_ip: str, tolerance: float) -> Optional[int]:
+    """진행 중인 경유지 이동을 **지금 위치부터 + 허용치 tolerance** 로 다시 보낸다.
+
+    목표·종류·도착 방향은 그대로. 경유지 좌표열이 없는 이동·정밀 동작은 건드리지 않는다.
+    반환: 새 move id (갈아타지 않았으면 None).
+    """
+    try:
+        cur = requests.get(robot_url(robot_ip, "/chassis/moves/current"), timeout=3)
+        if cur.status_code != 200:
+            return None
+        d = cur.json()
+        if str(d.get("state")) != "moving" or not d.get("route_coordinates"):
+            return None
+        if d.get("type") in ("align_with_rack", "charge", "to_unload_point"):
+            return None
+        from app.routers.map import _read_tracked_pose
+        from app.services.waypoint_route import trim_route
+        p = _read_tracked_pose(robot_ip, timeout=2.0)
+        if not (p and p.get("position")):
+            return None
+        rc = trim_route(str(d["route_coordinates"]),
+                        float(p["position"][0]), float(p["position"][1]))
+        body = {"creator": d.get("creator") or "rcs", "type": d.get("type"),
+                "target_x": d.get("target_x"), "target_y": d.get("target_y"),
+                "target_ori": d.get("target_ori"),
+                "route_coordinates": rc, "detour_tolerance": float(tolerance)}
+        if d.get("properties"):
+            body["properties"] = d["properties"]
+        new_id = robot_post(robot_ip, "/chassis/moves", body).get("id")
+        if new_id:
+            _move_replaced.setdefault(robot_ip, {})[int(d["id"])] = int(new_id)
+        return new_id
+    except Exception as e:
+        logger.warning(f"[preempt] {robot_ip} 허용치 갈아타기 실패(무시): {e}")
+        return None
+
+
+def _follow_replaced(robot_ip: str, move_id: int) -> Optional[int]:
+    """`preempt_move` 로 바뀐 이동이면 마지막 새 id. 아니면 None."""
+    table = _move_replaced.get(robot_ip) or {}
+    new_id = None
+    while move_id in table:
+        move_id = table.pop(move_id)
+        new_id = move_id
+    return new_id
+
+
 def resume_robot_job(robot_ip: str):
     """일시정지 해제 — 이전에 cancel 된 이동은 safe_move 가 자동 재시도."""
     _paused_flags.pop(robot_ip, None)
@@ -721,6 +776,13 @@ def wait_move(ip: str, move_id: int, timeout: int = MOVE_TIMEOUT,
         _wait_if_paused(ip)
         resp = robot_get(ip, f"/chassis/moves/{move_id}")
         state = resp.get("state", "")
+        if state == "cancelled":
+            # 안전존이 허용치를 바꾸려고 새 명령으로 갈아탔다 — 새 id 를 이어서 기다린다
+            nid = _follow_replaced(ip, move_id)
+            if nid:
+                logger.info(f"[wait_move] {ip} move#{move_id} → #{nid} 로 갈아탐(허용치 변경) — 계속 대기")
+                move_id = nid
+                continue
         if state in ("succeeded", "failed", "cancelled"):
             # paused 때문에 발생한 cancel 임을 표시 — safe_move 가 재시도하도록
             if state == "cancelled" and saw_pause:

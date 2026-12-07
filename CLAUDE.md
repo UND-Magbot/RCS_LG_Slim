@@ -3,11 +3,11 @@
 > 이 폴더는 **slim AMR(자체개발 로봇) 전용 관제**다. AutoXing 로봇용 LG 관제(`RCS_LG`, `RCS_LG_RC1`)를
 > 복사해 와서 **slim 용으로 전환하는 중**이다. 코드 상당 부분이 아직 AutoXing 그대로다 — §3 전환 상태를 먼저 볼 것.
 
-## 🚫 0. git 에 올리지 말 것
+## 0. git — slim 전용 저장소
 
-- 이 폴더의 `origin` 은 **`UND-Magbot/RCS_LG_RC1`(AutoXing 현장 운영 저장소)** 를 그대로 가리킨다(복사해 온 흔적).
-  여기서 push 하면 운영 중인 RC1 에 slim 작업이 섞인다.
-- **커밋·push 하지 않는다.** 사용자가 명시적으로 요청할 때만. slim 전용 저장소가 생기면 그때 `origin` 을 바꾼다.
+- 2026-12-07 `origin` = **`UND-Magbot/RCS_LG_Slim`**(slim 전용). 옛 원격(AutoXing 현장 운영 저장소 `RCS_LG_RC1`)은 `rc1` 로 이름만 남겼다 — **`rc1` 로 push 하지 않는다**(운영 중인 RC1 에 slim 작업이 섞인다).
+- 커밋·push 는 사용자가 요청할 때만.
+- slim 지도는 원래 git 밖(`.gitignore`)이지만 `static/maps/slim_map_1207_1421_*.png`, `data/slim_maps/map_1207_1421.zip` 은 `git add -f` 로 올렸다. 새 지도도 올리려면 `-f`.
 
 ## 언어·용어
 - 모든 답변·문서·코드 주석은 한국어

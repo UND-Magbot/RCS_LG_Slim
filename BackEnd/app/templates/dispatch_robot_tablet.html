@@ -115,6 +115,23 @@
       font-size: clamp(17px, 3vw, 32px);
       font-weight: 700; line-height: 1.6; opacity: .95; margin: 0;
     }
+    /* slim 로봇 상태 띠 (2026-12-07, 4단계) — 헤더 바로 아래. AutoXing 로봇이면 비어 있어 안 보인다 */
+    #slim-bar { display: none; flex-direction: column; gap: 6px; padding: 10px clamp(14px, 2.4vw, 24px);
+                background: #141a23; border-bottom: 1px solid #232b38; font-size: clamp(14px, 2vw, 19px); }
+    #slim-bar.show { display: flex; }
+    .slim-line { color: #9fb0c8; }
+    .slim-warn { color: #ffd36d; font-weight: 700; }
+    .slim-warn.hot { color: #ffd7d3; background: #3a1512; border: 2px solid #b3261e; border-radius: 10px;
+                     padding: 8px 12px; font-size: clamp(16px, 2.6vw, 24px); font-weight: 800; }
+    .slim-alarm { color: #ff8a9c; font-weight: 700; }
+    .slim-offline { color: #ffa46d; font-weight: 700; }
+    .btn-release {
+      background: #35211b; color: #ffb08a; border: 1px solid #7a3b2b;
+      padding: clamp(12px, 2.4vh, 20px); font-size: clamp(17px, 2.8vw, 26px);
+    }
+    .btn-release:disabled { opacity: 0.5; cursor: not-allowed; }
+    .btn-warn { background: #b3542b; }
+
     @keyframes es-blink { 0%,100% { filter: brightness(1); } 50% { filter: brightness(1.35); } }
   </style>
 </head>
@@ -123,12 +140,16 @@
     <span class="robot">{{ROBOT_NAME}}</span>
     <span class="badge" id="badge">연결 중…</span>
   </header>
+  <!-- slim 로봇 상태 (zone·장애물 정지·알람·연결 끊김) — slimRender() 가 채운다 -->
+  <div id="slim-bar"></div>
 
   <main id="main">
     <div class="big-state">상태를 불러오는 중…</div>
   </main>
 
   <footer>
+    <!-- slim 로봇이 작업 없이 렉을 든 채 섰을 때만 보인다 (rack_held) -->
+    <button class="btn btn-release" id="release-btn" style="display:none">렉 내리기</button>
     <button class="btn btn-confirm" id="confirm-btn" disabled>확인</button>
     <button class="btn btn-end" id="end-btn">작업 종료</button>
   </footer>
@@ -140,6 +161,18 @@
       <div class="row">
         <button class="btn btn-danger" id="end-ok">종료</button>
         <button class="btn btn-ghost" id="end-cancel">취소</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- [렉 내리기] 확인 (slim 로봇 전용, 2026-12-07) -->
+  <div class="overlay" id="release-modal">
+    <div class="modal">
+      <h2>렉 내리기</h2>
+      <p>로봇 주변을 확인했나요?<br/>그 자리에서 리프트를 내리고 렉에서 빠져나옵니다.</p>
+      <div class="row">
+        <button class="btn btn-warn" id="release-ok">렉 내리기</button>
+        <button class="btn btn-ghost" id="release-cancel">취소</button>
       </div>
     </div>
   </div>
@@ -193,6 +226,43 @@
       el.classList.toggle("show", !!(state && state.estop));
     }
 
+    // ── slim 로봇 표시 (2026-12-07, 4단계) ──────────────────────
+    //   서버가 slim 로봇에만 slim/zone/blocked_s/alarms/phase_text/unreachable/rack_held 를 준다.
+    //   zone·blocked_s 는 로봇이 판정한 값이다(docs/13 결정 3) — 여기서는 보여주기만 한다.
+    const SLIM_BLOCKED_ALERT_SEC = 20;   // docs/13 §2 — 이보다 오래 막히면 눈에 띄게
+    let releasing = false;
+    function slimEsc(s) {
+      return String(s == null ? "" : s).replace(/[&<>"]/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[c]);
+    }
+    function slimRender() {
+      const bar = document.getElementById("slim-bar");
+      const rel = document.getElementById("release-btn");
+      const r = state && state.slim ? state : null;
+      const out = [];
+      if (r) {
+        if (r.unreachable) {
+          out.push(`<div class="slim-offline">⚠ 로봇 연결 끊김 (명령은 계속 수행 중일 수 있음)</div>`);
+        } else {
+          if (r.phase_text) out.push(`<div class="slim-line">로봇: ${slimEsc(r.phase_text)}</div>`);
+          if (r.zone === "yellow") out.push(`<div class="slim-warn">서행 구역 — 앞에 장애물</div>`);
+          if (r.zone === "red") out.push(`<div class="slim-alarm">정지 구역 — 앞에 장애물</div>`);
+          if (r.blocked_s != null && r.blocked_s > 0) {
+            const hot = r.blocked_s > SLIM_BLOCKED_ALERT_SEC;
+            out.push(`<div class="slim-warn${hot ? " hot" : ""}">${hot ? "⚠ " : ""}장애물로 정지 ${r.blocked_s}초`
+                     + `${hot ? " — 앞을 막고 있는 물건을 치워 주세요" : ""}</div>`);
+          }
+        }
+        for (const a of (r.alarms || [])) out.push(`<div class="slim-alarm">⚠ ${slimEsc(a)}</div>`);
+      }
+      bar.innerHTML = out.join("");
+      bar.classList.toggle("show", out.length > 0);
+      // [렉 내리기] — 작업 없이 렉을 든 채 선 slim 로봇. 연결이 끊겼으면 명령이 닿지 않으므로 숨긴다.
+      const showRel = !!(r && r.rack_held && !r.unreachable) || releasing;
+      rel.style.display = showRel ? "" : "none";
+      rel.disabled = releasing;
+      rel.textContent = releasing ? "렉 내리는 중…" : "렉 내리기";
+    }
+
     function render() {
       const badge = document.getElementById("badge");
       const main = document.getElementById("main");
@@ -200,6 +270,7 @@
       const endBtn = document.getElementById("end-btn");
       renderEstop();
       if (!state) return;
+      slimRender();
 
       // 활성 배차 없음
       if (!state.active) {
@@ -311,6 +382,29 @@
         toast("종료 실패: " + e.message);
       } finally {
         pendingActions--;
+        refresh(true);
+      }
+    };
+
+    document.getElementById("release-btn").onclick = () => {
+      if (!releasing) document.getElementById("release-modal").classList.add("show");
+    };
+    document.getElementById("release-cancel").onclick = () =>
+      document.getElementById("release-modal").classList.remove("show");
+    document.getElementById("release-ok").onclick = async () => {
+      document.getElementById("release-modal").classList.remove("show");
+      if (releasing) return;
+      releasing = true;
+      render();
+      toast("렉 내리는 중…");
+      try {
+        // 리프트 내림 → 렉에서 빠져나오기가 끝날 때까지 응답이 오지 않는다(최대 1~2분)
+        await api(`/api/dispatch/robot/${ROBOT_ID}/slim/release-rack`, { method: "POST" });
+        toast("렉 내리기 완료");
+      } catch (e) {
+        toast("렉 내리기 실패: " + e.message);
+      } finally {
+        releasing = false;
         refresh(true);
       }
     };

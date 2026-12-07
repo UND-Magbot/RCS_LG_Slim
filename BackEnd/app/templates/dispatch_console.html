@@ -57,6 +57,18 @@
     }
     .robot-state-pill.busy { background: #1e3a5a; color: #6db5ff; }
     .robot-state-pill.idle { background: #1e4d33; color: #6dd99b; }
+    /* slim 로봇 상태 줄 (2026-12-07, 4단계) — 로봇이 판정한 zone·장애물 정지·알람·연결 끊김 */
+    .slim-lines { display: flex; flex-direction: column; gap: 4px; font-size: clamp(11px, 1.25vw, 13px); }
+    .slim-line { color: #9fb0c8; }
+    .slim-zone { font-size: clamp(10px, 1.1vw, 12px); padding: 2px 8px; border-radius: 999px; font-weight: 700; white-space: nowrap; }
+    .slim-zone.yellow { background: #4a3a1e; color: #ffd36d; }
+    .slim-zone.red { background: #4d1e22; color: #ff8a9c; }
+    .slim-warn { color: #ffd36d; font-weight: 600; }
+    .slim-warn.hot { color: #ffd7d3; background: #3a1512; border: 1px solid #b3261e; border-radius: 7px; padding: 4px 8px; font-weight: 800; }
+    .slim-alarm { color: #ff8a9c; font-weight: 600; }
+    .slim-offline { color: #ffa46d; font-weight: 600; }
+    .btn-control.release { background: #35211b; border-color: #7a3b2b; color: #ffb08a; }
+    .off-note { font-size: 12px; color: #ffa46d; padding: 0 4px 6px 21px; }
     .btn-control {
       background: #2a3343; color: #cfe0ff; border: 1px solid #34405a; border-radius: 9px;
       padding: 10px; font-size: clamp(12px, 1.5vw, 15px); font-weight: 700; cursor: pointer; width: 100%;
@@ -491,7 +503,9 @@
     <main>
       <!-- 현장 검증 버튼 2개 (2026-11-25) — 설비 연동 시험용. 로직은 services/field_test.py
            작업지점 타일(자재실·EOL)은 이 서버에선 안 써서 기본으로 숨긴다 → [작업지점 보기] 로 켬 -->
-      <section class="ft-panel" id="ft-panel">
+      <!-- 2026-12-07 slim 관제 — 현장 검증 패널(RC1 S600 설비 연동 시험)은 화면에서 뺐다. 공정은 아래 작업지점 타일
+           (R 호출 → J 배송·확인)에서 한다. 서버 field_test.py·API 와 아래 마크업은 남겨 둔다(display:none, 폴링 안 함). -->
+      <section class="ft-panel" id="ft-panel" style="display:none">
         <div class="ft-head">
           <span class="ft-title">현장 검증 <span id="ft-target" style="color:#6db5ff;font-weight:600"></span></span>
           <select id="ft-robot" class="ft-sel" title="대상 로봇"></select>
@@ -535,7 +549,7 @@
           </div>
         </div>
       </section>
-      <div id="grid-wrap" hidden><div class="grid" id="grid"></div></div>
+      <div id="grid-wrap"><div class="grid" id="grid"></div></div>
     </main>
     <aside class="sidebar">
       <div class="sidebar-title"><span>로봇</span><span id="robot-count" style="font-weight:600;color:#6db5ff"></span></div>
@@ -704,7 +718,8 @@
 
       <!-- ══════════ [제어] 탭 ══════════ -->
       <div id="rc-pane-ctrl">
-        <div class="rc-section">
+        <!-- id="rc-mode-sec"·"rc-move-sec" — slim 로봇이면 숨긴다(rcApplySlim, 2026-12-07) -->
+        <div class="rc-section" id="rc-mode-sec">
           <!-- "자동/원격" → "자동 운전/수동 조작" (2026-09-17).
                LTE 로 멀리서 보는 것도 '원격' 이라 종전 명칭이 헷갈렸다.
                ※ 서버로 보내는 mode 값은 종전대로 auto|remote 다 — API 는 안 바뀐다. -->
@@ -713,16 +728,25 @@
             <button class="rc-mode-btn" id="rc-remote">수동 조작</button>
           </div>
         </div>
+        <!-- slim 로봇일 때만 보인다 — 숨긴 버튼이 왜 없는지 알려 준다 -->
+        <div class="vc-hint" id="rc-slim-note" style="display:none; margin-top:10px">
+          자체개발(slim) 로봇입니다. 렉 진입·리프트·충전 도킹은 로봇이 스스로 합니다.
+          경유지는 서지 않고 지나가고, 경로 위에 장애물이 있으면 <b>돌아가지 않고 서서 기다렸다가</b> 치워지면 같은 길로 갑니다.
+          속도·안전거리는 [설정] 탭에서 로봇에 직접 씁니다. 수동 조작(방향·리프트)·일시정지·[테스트] 탭은 없습니다.
+          렉을 든 채 멈추면 로봇 목록의 <b>[렉 내리기]</b>를 쓰세요.
+        </div>
 
         <!-- 자동 운전 패널 -->
         <div id="rc-panel-auto">
-          <div class="rc-section">
+          <div class="rc-section" id="rc-move-sec">
             <h4>이동 제어</h4>
             <div class="rc-grid">
               <button class="rc-action danger" id="rc-pause" data-rc="pause">작업 정지 (일시정지)</button>
               <button class="rc-action" id="rc-resume" data-rc="resume" style="display:none; border-color:rgba(61,224,164,0.5); color:#3de0a4">재개 (이어서 진행)</button>
+              <!-- slim 정지 = 지금 명령 취소 + 그 자리 정지(로봇 stop). AutoXing 은 위 일시정지를 쓴다 -->
+              <button class="rc-action danger" id="rc-slim-stop" data-rc="slim_stop" style="display:none">정지</button>
               <button class="rc-action" data-rc="dock">충전소 복귀</button>
-              <button class="rc-action" data-rc="restart">시스템 재시작</button>
+              <button class="rc-action" id="rc-restart" data-rc="restart">시스템 재시작</button>
             </div>
           </div>
           <!-- 2026-09-17 삭제 — [대기장소 복귀] · 자동 운전의 [잭 제어]
@@ -761,7 +785,8 @@
               <summary><span class="qmark">?</span>두 방식이 무엇이 다른가</summary>
             <div class="vc-hint">
               <b>경유지 경유</b> — 맵에 찍은 <span class="mono">W1·W2…</span> 를 거쳐 지정한 길로만 갑니다.
-              경유지가 없으면 자동으로 직행이 됩니다.<br>
+              경유지가 없으면 자동으로 직행이 됩니다.
+              slim 로봇은 경유지를 <b>서지 않고 지나가고</b>, 막히면 돌아가지 않고 서서 기다립니다.<br>
               <b>직행</b> — 경유지를 쓰지 않고 로봇이 스스로 길을 찾아 갑니다.<br><br>
               <b>왜 나눠 뒀나</b> — 2026-09-22 현장에서 비이상적 정지 10건이
               <b>전부 경유지 주행에서만</b> 났습니다(직행 80m·랙정렬 11m 구간은 0건).
@@ -849,7 +874,7 @@
           <input type="range" id="vc-interval" min="3" max="20" step="1" class="vc-range">
           <span class="vc-value" id="vc-interval-val">5초</span>
         </div>
-        <div class="vc-row">
+        <div class="vc-row" id="vc-server-row">
           <span class="vc-label">서버 주소</span>
           <input type="text" id="vc-server-url" class="vc-select" style="flex:1"
                  placeholder="비워두면 자동 (예: http://10.115.244.11:8002)">
@@ -859,7 +884,7 @@
       </div>
 
       <!-- 주행 속도 (로봇별) — 잭 상태별 2단 (LGIT 요청 1번) -->
-      <div class="rc-section">
+      <div class="rc-section" id="rc-speed-sec">
         <h4>주행 속도</h4>
         <div class="vc-row">
           <span class="vc-label" style="width:104px">공차 속도<br><span style="font-size:11px">(랙 없음)</span></span>
@@ -882,7 +907,7 @@
       </div>
 
       <!-- 전방 장애물 안전거리 (Yellow/Red) -->
-      <div class="rc-section">
+      <div class="rc-section" id="rc-safety-sec">
         <h4>전방 장애물 안전거리</h4>
         <div class="vc-row">
           <label class="vc-toggle">
@@ -923,6 +948,55 @@
           작업지점(랙 위치·충전소·대기장소) <b>반경 1.9 m 안에서는 판정하지 않습니다</b> —
           랙 밑 이탈·정렬 재시도가 막히기 때문입니다. 그때는 <b>[제어] 탭의 전방 장애물</b> 표시가
           <span style="color:#9aa4b2">작업지점(해제)</span> 로 바뀝니다.
+        </div>
+        </details>
+      </div>
+
+      <!-- slim 주행 속도·안전거리 (2026-12-07) — 값의 원본은 로봇(/rcs/state config). [확인 — 적용] 때 config 명령.
+           AutoXing 항목(rc-speed-sec·rc-safety-sec)은 slim 이면 숨기고 이것을 보인다(rcApplySlim). -->
+      <div class="rc-section" id="rc-slim-speed-sec" style="display:none">
+        <h4>주행 속도 <span class="tn-tag">로봇에 직접 씁니다</span></h4>
+        <div class="vc-row">
+          <span class="vc-label">주행 속도</span>
+          <input type="range" id="sl-speed" min="0.1" max="1.0" step="0.05" class="vc-range">
+          <span class="vc-value" id="sl-speed-val">-</span>
+        </div>
+        <div class="vc-hint">빈 로봇·렉을 든 로봇이 같은 값을 씁니다. 출발·도착·좁은 곳에서는 로봇이 스스로 줄입니다.</div>
+      </div>
+      <div class="rc-section" id="rc-slim-zone-sec" style="display:none">
+        <h4>전방 장애물 안전거리 <span class="tn-tag">로봇이 판정</span></h4>
+        <div class="vc-row">
+          <label class="vc-toggle">
+            <input type="checkbox" id="sl-zen">
+            <span>사용</span>
+          </label>
+        </div>
+        <div class="vc-row">
+          <span class="vc-label">서행 거리</span>
+          <input type="range" id="sl-yellow" min="1.0" max="6" step="0.1" class="vc-range">
+          <span class="vc-value" id="sl-yellow-val">-</span>
+        </div>
+        <div class="vc-row">
+          <span class="vc-label">정지 거리</span>
+          <input type="range" id="sl-red" min="0.5" max="3" step="0.1" class="vc-range">
+          <span class="vc-value" id="sl-red-val">-</span>
+        </div>
+        <div class="vc-row">
+          <span class="vc-label">서행 속도</span>
+          <input type="range" id="sl-slow" min="0.1" max="0.6" step="0.05" class="vc-range">
+          <span class="vc-value" id="sl-slow-val">-</span>
+        </div>
+        <div class="vc-hint" id="sl-hint"></div>
+        <details class="hint">
+          <summary><span class="qmark">?</span>어떻게 판정하나요 · 주의사항</summary>
+        <div class="vc-hint">
+          로봇이 <b>앞으로 갈 경로 위</b>의 장애물만 봅니다(경로 폭 = 차체, 렉을 들었으면 렉 폭 + 5 cm).
+          코너에서 통로 벽을 잡아 서지 않게 하려는 것입니다. 거리는 로봇(렉) 앞끝 기준입니다.<br>
+          <b>정지 거리</b> 안이면 서고, <b>서행 거리</b> 안이면 서행 속도로 줄입니다.
+          장애물이 치워지면 <b>돌아가지 않고 같은 경로로</b> 다시 갑니다 — 시간 제한 없이 기다리며, 20초 넘게 서 있으면 콘솔에 알림이 뜹니다.<br>
+          경유 주행(호출·배송·복귀·단일 이동의 이동 구간)에만 걸립니다. 렉 진입·충전 도킹처럼 일부러 다가가는 동작에는 걸지 않습니다.
+          마지막 안전장치(앞 0.58 m 충돌 감시 정지)는 늘 켜져 있습니다.<br>
+          <b>사람과 사물은 구분하지 못합니다</b>. 인증된 안전장치가 아니라 소프트웨어 보조 정지입니다.
         </div>
         </details>
       </div>
@@ -1154,6 +1228,8 @@
 
       renderRobots();
       renderNotices();
+      sfPaint();
+      rcSlimPaint();
 
       const grid = document.getElementById("grid");
       if (!data.pois.length) {
@@ -1420,7 +1496,10 @@
             </div>
             <div class="robot-card-row">
               <span class="robot-state-pill ${s.cls}">${s.txt}${loc}</span>
+              ${slimZoneHtml(r)}
             </div>
+            ${slimLinesHtml(r)}
+            ${slimReleaseHtml(r)}
             <button class="btn-control" data-ctrl-ip="${r.robot_ip || ""}"
                     data-ctrl-name="${r.robot_name}" data-ctrl-id="${r.robot_id}"
                     ${canControl ? "" : "disabled"}>
@@ -1437,12 +1516,73 @@
               <div class="off-row">
                 <span class="robot-dot"></span>
                 <span class="off-name" title="${r.robot_name}">${shortRobotName(r.robot_name)}</span>
-              </div>`).join("")}
+              </div>
+              ${r.slim ? `<div class="off-note">${SLIM_OFFLINE_TXT}</div>` : ""}`).join("")}
           </div>`;
       }
       list.innerHTML = html;
     }
+
+    // ── slim 로봇 표시 (2026-12-07, 4단계) ──────────────────────
+    //   서버가 slim 로봇에만 slim/zone/blocked_s/alarms/mode/phase_text/unreachable/rack_held 를 준다.
+    //   AutoXing 로봇은 이 키가 없으므로 아래 함수들은 빈 문자열을 돌려준다.
+    //   zone·blocked_s 는 **로봇이 판정**한 값이다(docs/13 결정 3) — 관제는 표시·알림만 한다.
+    const SLIM_BLOCKED_ALERT_SEC = 20;   // docs/13 §2 — 이보다 오래 막히면 눈에 띄게 알린다
+    const SLIM_OFFLINE_TXT = "로봇 연결 끊김 (명령은 계속 수행 중일 수 있음)";
+    const SLIM_ZONE_TXT = { yellow: "서행 구역", red: "정지 구역" };
+    const slimReleasing = new Set();      // [렉 내리기] 진행 중인 robot_id — 다시 그려도 버튼을 잠가 둔다
+    function slimEsc(s) {
+      return String(s == null ? "" : s).replace(/[&<>"]/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[c]);
+    }
+    function slimZoneHtml(r) {
+      if (!r.slim || r.unreachable || !SLIM_ZONE_TXT[r.zone]) return "";
+      return `<span class="slim-zone ${r.zone}">${SLIM_ZONE_TXT[r.zone]}</span>`;
+    }
+    function slimLinesHtml(r) {
+      if (!r.slim) return "";
+      const out = [];
+      if (r.unreachable) out.push(`<div class="slim-offline">⚠ ${SLIM_OFFLINE_TXT}</div>`);
+      if (r.phase_text) out.push(`<div class="slim-line">로봇: ${slimEsc(r.phase_text)}</div>`);
+      if (r.blocked_s != null && r.blocked_s > 0) {
+        const hot = r.blocked_s > SLIM_BLOCKED_ALERT_SEC;
+        out.push(`<div class="slim-warn${hot ? " hot" : ""}">${hot ? "⚠ " : ""}장애물로 정지 ${r.blocked_s}초</div>`);
+      }
+      for (const a of (r.alarms || [])) out.push(`<div class="slim-alarm">⚠ ${slimEsc(a)}</div>`);
+      return out.length ? `<div class="slim-lines">${out.join("")}</div>` : "";
+    }
+    function slimReleaseHtml(r) {
+      // 작업 없이 렉을 든 채 서 있는 slim 로봇만. 연결이 끊겨 있으면 명령이 닿지 않으므로 숨긴다.
+      if (!r.slim || !r.rack_held || r.unreachable) return "";
+      const busy = slimReleasing.has(r.robot_id);
+      return `<button class="btn-control release" data-release-id="${r.robot_id}"
+                      data-release-name="${slimEsc(r.robot_name)}" ${busy ? "disabled" : ""}>
+                ${busy ? "렉 내리는 중…" : "렉 내리기"}
+              </button>`;
+    }
+    async function slimReleaseRack(robotId, name) {
+      if (slimReleasing.has(robotId)) return;
+      if (!(await ask(`현장을 확인했나요? ${name} — 그 자리에서 렉을 내리고 빠져나옵니다`, "렉 내리기"))) return;
+      slimReleasing.add(robotId);
+      renderRobots();
+      toast(`${name} 렉 내리는 중…`);
+      try {
+        // 리프트 내림 → 렉에서 빠져나오기가 끝날 때까지 응답이 오지 않는다(최대 1~2분)
+        await api(`/api/dispatch/robot/${robotId}/slim/release-rack`, { method: "POST" });
+        toast(`${name} 렉 내리기 완료`);
+      } catch (e) {
+        toast(`렉 내리기 실패: ${e.message}`);
+      } finally {
+        slimReleasing.delete(robotId);
+        refresh(true);
+      }
+    }
+
     document.getElementById("robot-list").addEventListener("click", (e) => {
+      const rel = e.target.closest("[data-release-id]");
+      if (rel) {
+        if (!rel.disabled) slimReleaseRack(parseInt(rel.dataset.releaseId), rel.dataset.releaseName || "로봇");
+        return;
+      }
       const btn = e.target.closest("[data-ctrl-ip]");
       if (!btn || !btn.dataset.ctrlIp) return;
       // robot_id 도 같이 넘긴다 — 강제 종료가 로봇별 엔드포인트라 id 가 필요하다.
@@ -2028,7 +2168,48 @@
       const zl = document.getElementById("zone-live");
       if (zl) zl.style.display = remote ? "none" : "";
       if (remote) szStopPoll();
-      else if (rcIp) szStartPoll();
+      else if (rcIp && !rcIsSlim()) szStartPoll();   // slim 은 서버 안전존이 아니라 로봇 판정(rcSlimPaint)
+    }
+
+    // ── slim 로봇이면 AutoXing 전용 조작을 숨긴다 (2026-12-07, 4단계 결정 7) ──
+    //   수동 조작(방향·리프트 업/다운) · 이동 제어(일시정지/재개·충전소 복귀·시스템 재시작)
+    //   · [설정] 탭의 주행 속도·안전거리·음성 서버 주소 · [테스트] 탭(주행 방식·경로 이탈 허용치·노면 감속…)
+    //   은 전부 AutoXing API 를 부른다. slim 은 /rcs/* 로만 통신한다(docs/13).
+    //   [설정] 탭의 **주행 음성 안내는 slim 도 쓴다**(2026-12-07 — 음원을 로봇에 올리고 로봇이 재생, docs/13 §4-5)
+    //   2026-12-07 — slim 도 [정지]·[충전소 복귀]·속도·안전거리를 쓴다(로봇 stop·charge·config). 일시정지·재개·재시작만 AutoXing 전용
+    const RC_AUTOXING_ONLY = ["rc-mode-sec", "rc-pause", "rc-restart", "rc-tab-test",
+                              "rc-speed-sec", "rc-safety-sec", "vc-server-row"];
+    const RC_SLIM_ONLY = ["rc-slim-stop", "rc-slim-speed-sec", "rc-slim-zone-sec"];
+    function rcRobot() {
+      return ((data && data.robots) || []).find(r => r.robot_id === rcRobotId) || null;
+    }
+    function rcIsSlim() { const r = rcRobot(); return !!(r && r.slim); }
+    function rcApplySlim() {
+      const slim = rcIsSlim();
+      for (const id of RC_AUTOXING_ONLY) {
+        const el = document.getElementById(id);
+        if (el) el.style.display = slim ? "none" : "";
+      }
+      for (const id of RC_SLIM_ONLY) {
+        const el = document.getElementById(id);
+        if (el) el.style.display = slim ? "" : "none";
+      }
+      if (slim) document.getElementById("rc-resume").style.display = "none";   // AutoXing 은 일시정지 폴링이 정한다
+      const note = document.getElementById("rc-slim-note");
+      if (note) note.style.display = slim ? "" : "none";
+    }
+    // 전방 장애물 표시 — slim 은 콘솔 상태(data.robots)의 로봇 판정 zone 을 그대로 보여준다
+    function rcSlimPaint() {
+      if (!rcIp || !rcIsSlim()) return;
+      const r = rcRobot();
+      const el = document.getElementById("sz-zone");
+      if (!el || !r) return;
+      if (r.unreachable) { el.textContent = "로봇 연결 끊김"; el.style.color = "#ffa46d"; return; }
+      let t = SZ_LABEL[r.zone] || r.zone || "-";
+      if (r.zone_m != null) t += ` · 앞 ${Number(r.zone_m).toFixed(1)} m`;
+      if (r.blocked_s != null && r.blocked_s > 0) t += ` · 장애물로 정지 ${r.blocked_s}초`;
+      el.textContent = t + " (로봇 판정)";
+      el.style.color = SZ_COLOR[r.zone] || "";
     }
     // ※ 서버로 보내는 mode 값은 종전대로 "auto" | "remote" — API 는 안 바뀌었다.
     //   화면 명칭만 자동 운전 / 수동 조작으로 바꿨다 (2026-09-17).
@@ -2062,20 +2243,21 @@
 
     // ── 설정 탭 보류함 (2026-09-18) ─────────────────────
     //   값을 바꿔도 바로 저장하지 않는다. [확인 — 적용] 을 눌러야 서버로 간다.
-    const cfgPending = { voice: {}, speed: {}, safety: {}, drive: {} };
+    const cfgPending = { voice: {}, speed: {}, safety: {}, drive: {}, slim: {} };
 
     function cfgCount() {
       return Object.keys(cfgPending.voice).length
            + Object.keys(cfgPending.speed).length
            + Object.keys(cfgPending.safety).length
-           + Object.keys(cfgPending.drive).length;
+           + Object.keys(cfgPending.drive).length
+           + Object.keys(cfgPending.slim).length;
     }
     function cfgMark(group, key, value) {
       cfgPending[group][key] = value;
       cfgRefreshBar();
     }
     function cfgClear() {
-      cfgPending.voice = {}; cfgPending.speed = {}; cfgPending.safety = {}; cfgPending.drive = {};
+      cfgPending.voice = {}; cfgPending.speed = {}; cfgPending.safety = {}; cfgPending.drive = {}; cfgPending.slim = {};
       cfgRefreshBar();
     }
     function cfgRefreshBar() {
@@ -2104,6 +2286,10 @@
       if (Object.keys(cfgPending.safety).length) {
         if (!(await szSave(cfgPending.safety))) failed.push("안전거리");
       }
+      if (Object.keys(cfgPending.slim).length) {
+        const why = await slSave(cfgPending.slim);
+        if (why) failed.push("속도·안전거리(" + why + ")");
+      }
       if (Object.keys(cfgPending.speed).length) {
         if (!rcIp) { failed.push("주행 속도"); }
         else {
@@ -2123,7 +2309,8 @@
       if (failed.length) {
         rcStatus("적용 실패: " + failed.join(", "));
         // 실패한 건 서버 값으로 화면을 되돌린다
-        vcLoad(); szLoad(); spLoad();
+        vcLoad();
+        if (rcIsSlim()) slLoad(); else { szLoad(); spLoad(); }
       } else {
         rcStatus("설정을 적용했습니다");
         toast("설정이 적용되었습니다");
@@ -2133,7 +2320,8 @@
     document.getElementById("cfg-apply").onclick = cfgApply;
     document.getElementById("cfg-reset").onclick = () => {
       cfgClear();
-      vcLoad(); szLoad(); spLoad();   // 서버 값으로 되돌린다
+      vcLoad();                       // 서버 값으로 되돌린다
+      if (rcIsSlim()) slLoad(); else { szLoad(); spLoad(); }
       rcStatus("변경을 취소했습니다");
     };
 
@@ -2177,8 +2365,13 @@
       const sel = document.getElementById("vc-audio");
       if ([...sel.options].some(o => o.value === cur)) sel.value = cur;
       const src = cfg.url ? "서버 음원" : "로봇 내장 음성";
+      // slim 은 내장 음성이 없다 — 내장을 골라 두었으면 LG 01 "이동중입니다" 를 쓴다(services/slim_voice)
+      const slimNote = rcIsSlim()
+        ? (cfg.url ? " slim 로봇은 음원을 로봇에 올려 두고 로봇이 직접 재생합니다."
+                   : " slim 로봇은 내장 음성이 없어 '01. 이동중입니다' 를 씁니다.")
+        : "";
       document.getElementById("vc-hint").textContent =
-        `로봇이 움직이는 동안 ${cfg.interval_sec}초마다 안내가 나갑니다. (${src})`;
+        `로봇이 움직이는 동안 ${cfg.interval_sec}초마다 안내가 나갑니다. (${src})${slimNote}`;
     }
 
     async function vcLoadAudioList() {
@@ -2251,8 +2444,9 @@
           body: JSON.stringify({ volume: Number(document.getElementById("vc-volume").value) }),
         });
         const d = await res.json();
-        rcStatus(d.ok ? "재생 명령 전송됨" : "재생 실패");
-      } catch (e) { rcStatus("재생 실패"); }
+        // 실패 이유(예: [unsupported] 로봇에 음성 안내 기능이 없습니다)를 그대로 보인다
+        rcStatus(d.ok ? "재생 명령 전송됨" : ("재생 실패" + (d.detail ? " — " + d.detail : "")));
+      } catch (e) { rcStatus("재생 실패 — 서버에 닿지 않음"); }
     };
 
     // ── 주행 속도 (로봇별) — 잭 상태별 2단 ─────────────
@@ -2656,22 +2850,33 @@
     function openRemoteModal(ip, name, robotId) {
       rcIp = ip; rcName = name; rcRobotId = robotId || null;
       rnClose(); rnPaint();
+      rcApplySlim();        // slim 이면 AutoXing 전용 조작을 숨긴다 (setRcMode 보다 먼저)
       setRcMode(false);
       setRcTab("ctrl");     // 열 때는 항상 [제어] 탭부터
       document.getElementById("rc-status").textContent = "";
       document.getElementById("remote-modal").classList.add("show");
       cfgClear();           // 앞 로봇에서 만지다 만 보류 변경분을 지운다
-      rcStartPausePoll();   // 정지/재개 버튼을 현재 상태에 맞춰 표시
-      vcLoad();             // 음성 설정을 서버에서 다시 읽어 화면에 반영
-      spLoad();             // 이 로봇의 현재 주행 속도를 읽어 슬라이더에 반영
-      szLoad();             // 안전거리 설정
-      szStartPoll();        // 현재 존 표시 시작
+      if (rcIsSlim()) {
+        // slim — 일시정지 플래그·속도·서버 안전존은 AutoXing 전용이라 읽지 않는다.
+        //   주행 음성 안내는 slim 도 쓴다(2026-12-07, docs/13 §4-5) — 설정을 읽어 화면에 반영
+        rcStopPausePoll();
+        szStopPoll();
+        vcLoad();
+        slLoad();           // 로봇에 걸린 속도·안전거리 (로봇 /rcs/state config)
+        rcSlimPaint();      // 로봇 판정 zone (콘솔 폴링마다 다시 그린다)
+      } else {
+        rcStartPausePoll(); // 정지/재개 버튼을 현재 상태에 맞춰 표시
+        vcLoad();           // 음성 설정을 서버에서 다시 읽어 화면에 반영
+        spLoad();           // 이 로봇의 현재 주행 속도를 읽어 슬라이더에 반영
+        szLoad();           // 안전거리 설정
+        szStartPoll();      // 현재 존 표시 시작
+      }
       gtLoadPois();         // 단일 이동 목적지 목록
       gtStartPoll();        // 단일 이동 진행 상황
     }
     async function closeRemoteModal() {
       if (rcRemote) { stopMove(); await changeControlMode("auto"); }
-      if (rcIp) rcPost(`twist-close/${rcIp}`);  // 유휴 조종 WS 정리
+      if (rcIp && !rcIsSlim()) rcPost(`twist-close/${rcIp}`);  // 유휴 조종 WS 정리 (AutoXing 전용)
       document.getElementById("remote-modal").classList.remove("show");
       rcStopPausePoll();
       szStopPoll();
@@ -2699,10 +2904,20 @@
       } else if (act === "resume") {
         if (await rcPost(`resume/${rcIp}`)) { rcSetPaused(false); rcStatus("재개 — 하던 이동을 다시 시도합니다"); }
         else rcStatus("재개 실패");
+      } else if (act === "slim_stop") {
+        // slim — 진행 중 명령을 취소하고 그 자리에 세운다(로봇 stop). 바로 멈춰야 하므로 묻지 않는다
+        try {
+          const res = await fetch(`/api/robots/cancel-move/${rcIp}`, { method: "POST" });
+          rcStatus(res.ok ? "정지 명령 전송" : "정지 실패");
+        } catch (e) { rcStatus("정지 실패 — 통신 오류"); }
       } else if (act === "dock") {
         // 2026-09-18 — 누르면 로봇이 바로 출발하므로 한 번 더 묻는다
         if (!(await ask("충전소 복귀" + (rcName ? ` — ${rcName}` : ""), "충전소 복귀"))) return;
-        rcStatus(await rcPost(`dock/${rcIp}`) ? "충전소 복귀 명령 전송" : "실패");
+        try {
+          const res = await fetch(`/api/robots/remote/dock/${rcIp}`, { method: "POST" });
+          const b = await res.json().catch(() => ({}));
+          rcStatus(res.ok ? "충전소 복귀 명령 전송" : ("실패 — " + (b.detail || res.status)));
+        } catch (e) { rcStatus("실패 — 통신 오류"); }
       }
       // 2026-09-17 [대기장소 복귀] 버튼은 화면에서 뺐다 — 강제 종료가 멈춘 자리에 랙을
       // 내려놓고 목적지까지 보내므로 W1 까지 들고 가 반납할 일이 없어졌다.
@@ -2760,6 +2975,64 @@
       if (rcPausePoll) { clearInterval(rcPausePoll); rcPausePoll = null; }
     }
 
+    // ── slim 주행 속도·안전거리 (2026-12-07) ───────────────
+    //   값의 원본은 로봇. 열 때 로봇에서 읽고, [확인 — 적용] 때 config 명령(로봇이 범위 검사).
+    const SL_IDS = { speed: "sl-speed", yellow_m: "sl-yellow", red_m: "sl-red", slow_v: "sl-slow" };
+    const SL_FMT = { speed: v => v.toFixed(2) + " m/s", yellow_m: v => v.toFixed(1) + " m",
+                     red_m: v => v.toFixed(1) + " m", slow_v: v => v.toFixed(2) + " m/s" };
+    function slSetDisabled(off) {
+      for (const id of Object.values(SL_IDS).concat(["sl-zen"])) document.getElementById(id).disabled = off;
+    }
+    function slPaint(cfg) {
+      const z = cfg.zone || {};
+      const vals = { speed: cfg.speed, yellow_m: z.yellow_m, red_m: z.red_m, slow_v: z.slow_v };
+      for (const [k, id] of Object.entries(SL_IDS)) {
+        const v = vals[k];
+        document.getElementById(id).value = v != null ? v : "";
+        document.getElementById(id + "-val").textContent = v != null ? SL_FMT[k](Number(v)) : "-";
+      }
+      document.getElementById("sl-zen").checked = z.enabled !== false;
+      document.getElementById("sl-hint").textContent = cfg.zone ? "" : "이 로봇은 안전거리 설정을 알려 주지 않습니다(로봇 갱신 필요).";
+    }
+    async function slLoad() {
+      if (!rcRobotId) return;
+      slSetDisabled(true);
+      document.getElementById("sl-hint").textContent = "로봇에서 읽는 중…";
+      try {
+        const res = await fetch(`/api/dispatch/robot/${rcRobotId}/slim/drive`);
+        const b = await res.json().catch(() => ({}));
+        if (!res.ok) { document.getElementById("sl-hint").textContent = "읽지 못함 — " + (b.detail || res.status); return; }
+        slPaint(b);
+        slSetDisabled(false);
+      } catch (e) { document.getElementById("sl-hint").textContent = "읽지 못함 — 통신 오류"; }
+    }
+    // 실패면 이유 문자열, 성공이면 ""
+    async function slSave(p) {
+      if (!rcRobotId) return "로봇 없음";
+      const body = {};
+      if (p.speed != null) body.speed = p.speed;
+      const zone = {};
+      for (const k of ["enabled", "yellow_m", "red_m", "slow_v"]) if (p[k] != null) zone[k] = p[k];
+      if (Object.keys(zone).length) body.zone = zone;
+      try {
+        const res = await fetch(`/api/dispatch/robot/${rcRobotId}/slim/drive`, {
+          method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body),
+        });
+        const b = await res.json().catch(() => ({}));
+        if (!res.ok) return b.detail || String(res.status);
+        slPaint(b);
+        return "";
+      } catch (e) { return "통신 오류"; }
+    }
+    for (const [k, id] of Object.entries(SL_IDS)) {
+      document.getElementById(id).addEventListener("input", (e) => {
+        const v = parseFloat(e.target.value);
+        document.getElementById(id + "-val").textContent = SL_FMT[k](v);
+        cfgMark("slim", k, v);
+      });
+    }
+    document.getElementById("sl-zen").addEventListener("change", (e) => cfgMark("slim", "enabled", e.target.checked));
+
     // ── 단일 이동 (연구용, 2026-09-23) ───────────────────
     //   배차를 안 태우고 POI 하나로 바로 보낸다.
     //   같은 목적지를 [경유지 경유] / [직행] 으로 번갈아 가보며 비교한다.
@@ -2788,11 +3061,17 @@
       st.style.display = run ? "" : "none";
       document.getElementById("gt-poi").disabled = run;
       document.querySelectorAll(".gt-mode").forEach(b => b.disabled = run);
-      if (!run) { info.innerHTML = ""; return; }
+      if (!run) {
+        // slim — 끝난 이동의 결과를 1분 동안 보여 준다(도착 / 정지함 / 실패 이유)
+        const l = s && s.last;
+        info.innerHTML = l ? `<b>${l.poi_name}</b> — <span style="color:${l.ok ? "#8bd17c" : "#ff8a9c"}">${slimEsc(l.message || (l.ok ? "도착" : "실패"))}</span>` : "";
+        return;
+      }
       const m = Math.floor((s.elapsed_sec || 0) / 60), sec = (s.elapsed_sec || 0) % 60;
       let t = `<b>${s.poi_name}</b> 로 이동 중 · ${m}분 ${sec}초`;
       if (s.move_type) t += `<br><span class="mono" style="color:#6f7c92">${s.move_type}</span>`;
       if (s.waypoints != null) t += ` · 경유지 ${s.waypoints}개`;
+      if (s.via && s.via.length) t += ` <span class="mono" style="color:#6f7c92">(${s.via.map(slimEsc).join(" → ")})</span>`;
       if (s.phase) t += `<br>${s.phase}`;
       info.innerHTML = t;
     }
@@ -2922,21 +3201,32 @@
     }
 
     // 전방 장애물로 멈춘 로봇 — 서버가 목록을 계속 주므로 치울 때까지 배너가 떠 있는다
+    //   2026-12-07 — slim 로봇은 서버 안전존이 아니라 **로봇이 판정**한다. 콘솔 상태(data.robots)의
+    //   blocked_s 가 20초를 넘은 slim 로봇을 같은 배너에 덧붙인다(sfPaint — render 때도 다시 그린다).
+    let sfServerList = [];
     async function sfAlertTick() {
-      const el = document.getElementById("sf-alert");
-      if (!el) return;
       try {
         const res = await fetch("/api/settings/safety/alerts");
         if (!res.ok) return;
-        const list = await res.json();
-        if (!list.length) { el.classList.remove("show"); el.textContent = ""; return; }
-        el.innerHTML = list.map(a => {
-          const d = (a.distance_m == null) ? "" : ` · 앞 ${Number(a.distance_m).toFixed(2)} m`;
-          return `⚠ <b>${a.robot_name}</b> 이(가) 장애물에 막혀 <b>${a.seconds}초째</b> 멈춰 있습니다`
-               + `<span class="sf-sub"> — 앞을 막고 있는 물건을 치워 주세요${d}</span>`;
-        }).join("<br>");
-        el.classList.add("show");
+        sfServerList = await res.json();
+        sfPaint();
       } catch (e) { /* 폴링 실패는 조용히 */ }
+    }
+    function sfPaint() {
+      const el = document.getElementById("sf-alert");
+      if (!el) return;
+      const slim = ((data && data.robots) || [])
+        .filter(r => r.slim && r.online && !r.unreachable
+                     && r.blocked_s != null && r.blocked_s > SLIM_BLOCKED_ALERT_SEC)
+        .map(r => ({ robot_name: r.robot_name, seconds: r.blocked_s, distance_m: null }));
+      const list = (sfServerList || []).concat(slim);
+      if (!list.length) { el.classList.remove("show"); el.textContent = ""; return; }
+      el.innerHTML = list.map(a => {
+        const d = (a.distance_m == null) ? "" : ` · 앞 ${Number(a.distance_m).toFixed(2)} m`;
+        return `⚠ <b>${a.robot_name}</b> 이(가) 장애물에 막혀 <b>${a.seconds}초째</b> 멈춰 있습니다`
+             + `<span class="sf-sub"> — 앞을 막고 있는 물건을 치워 주세요${d}</span>`;
+      }).join("<br>");
+      el.classList.add("show");
     }
 
     // ══ 로그 화면 (2026-11-06) ═════════════════════════════════════
@@ -3171,8 +3461,7 @@
       document.getElementById("ft-d2").textContent = c.b2_poi_id
         ? `${p ? p.name : "포인트 #" + c.b2_poi_id} 으로 이동 (${c.b2_mode === "direct" ? "직행" : "경유지 경유"})`
         : "목적지 미설정 — ✎ 설정에서 포인트를 고르세요";
-      document.getElementById("grid-wrap").hidden = !c.show_grid;   // 보기 모드도 이 설정을 따른다(기본 숨김)
-      document.getElementById("ft-grid").textContent = c.show_grid ? "작업지점 숨기기" : "작업지점 보기";
+      // 2026-12-07 작업지점 타일은 항상 보인다(현장 검증 패널을 뺐다) — show_grid 설정은 쓰지 않는다
     }
 
     async function ftLoadPois() {
@@ -3269,8 +3558,9 @@
       ftRefresh();
     });
 
-    ftRefresh();
-    ft.timer = setInterval(ftRefresh, 2000);
+    // 2026-12-07 현장 검증 패널을 뺐으므로 읽지도 폴링하지도 않는다(되살리려면 아래 두 줄과 #ft-panel 표시)
+    // ftRefresh();
+    // ft.timer = setInterval(ftRefresh, 2000);
 
     refresh(true);
     sfAlertTick();

@@ -9,10 +9,10 @@ import { MapToolbarTop } from "../components/ui/map/MapToolbarTop";
 import { MapFloatingPanel } from "../components/ui/map/MapFloatingPanel";
 import { RobotConnectModal } from "../components/ui/map/RobotConnectModal";
 import { MappingSetupModal } from "../components/ui/map/MappingSetupModal";
-import { MappingModal } from "../components/ui/map/MappingModal";
 import { MapSyncModal } from "../components/ui/map/MapSyncModal";
 import { MapRelocalizeModal } from "../components/ui/map/MapRelocalizeModal";
 import { POIEditPopup } from "../components/ui/map/POIEditPopup";
+import { SlimMapModal } from "../components/ui/map/SlimMapModal";
 import { LineDirectionPopup } from "../components/ui/map/LineDirectionPopup";
 import { LineEditPopup } from "../components/ui/map/LineEditPopup";
 import type {
@@ -59,6 +59,8 @@ type MapItem = {
   grid_origin_x: number;
   grid_origin_y: number;
   grid_resolution: number;
+  /** slim 로봇 지도에 연결된 맵이면 그 지도 이름 (slim_map_links) */
+  slim_map?: string | null;
 };
 
 function formatDateTime() {
@@ -153,7 +155,6 @@ export default function MapPage() {
 
   // Mapping flow
   const [mappingSetupOpen, setMappingSetupOpen] = useState(false);
-  const [mappingModalOpen, setMappingModalOpen] = useState(false);
   const [mappingBusinessId, setMappingBusinessId] = useState<number | null>(null);
   const [mappingAreaId, setMappingAreaId] = useState("");
   const [mappingAreaName, setMappingAreaName] = useState("");
@@ -175,7 +176,11 @@ export default function MapPage() {
   const [areas, setAreas] = useState<AreaItem[]>([]);
   const [selectedArea, setSelectedArea] = useState("");
   const [areaMaps, setAreaMaps] = useState<MapItem[]>([]);
+  const [mapsReloadKey, setMapsReloadKey] = useState(0);   // slim 지도 가져오기 뒤 맵 목록 다시 읽기
+  const [slimMapOpen, setSlimMapOpen] = useState(false);
   const [selectedMapId, setSelectedMapId] = useState<number | null>(null);
+  // 지금 맵이 slim 로봇 지도에 연결된 맵인가 — [POI 동기화] 를 AutoXing 매핑 없이도 켠다
+  const selectedSlimMap = areaMaps.find((m) => m.id === selectedMapId)?.slim_map ?? null;
   const [selectedMappingId, setSelectedMappingId] = useState<number | null>(null);
   const [mapImageUrl, setMapImageUrl] = useState<string | null>(null);
   const [mapMeta, setMapMeta] = useState<MapMeta>(null);
@@ -404,7 +409,7 @@ export default function MapPage() {
         setPois([]);
         setLines([]);
       });
-  }, [selectedArea]);
+  }, [selectedArea, mapsReloadKey]);
 
   // ── 로봇 실시간 위치 WS 연결 ──
   useEffect(() => {
@@ -1020,6 +1025,36 @@ export default function MapPage() {
     [mapMeta, mapImageSize]
   );
 
+  // ── slim [로봇으로 찍기] (docs/13 §4-2, 결정 6) ──
+  //   로봇이 선 자리를 재서 그 POI 를 옮긴다. DB 에는 [저장] 때 들어가고, 저장하면 백엔드가 로봇에 POI 를 다시 보낸다.
+  const [slimRobots, setSlimRobots] = useState<{ id: number; name: string }[]>([]);
+  useEffect(() => {
+    apiFetch<{ items: { id: number; name: string; is_slim?: boolean }[] }>("/api/map/robots")
+      .then((d) => setSlimRobots(d.items.filter((r) => r.is_slim).map((r) => ({ id: r.id, name: r.name }))))
+      .catch(() => setSlimRobots([]));
+  }, []);
+
+  const handlePOICapture = useCallback(
+    async (poiId: string, robotId: number, kind: "charger" | "cart" | "point", cart?: string) => {
+      if (!selectedMapId) throw new Error("맵을 먼저 선택해 주세요.");
+      const r = await apiFetch<{ worldX: number; worldY: number; angle: number }>(
+        `/api/map/maps/${selectedMapId}/slim/capture`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ robot_id: robotId, kind, ...(cart ? { cart } : {}) }),
+        }
+      );
+      const svg = worldToSvg(r.worldX, r.worldY);
+      if (!svg) throw new Error("지도 원점·해상도 정보가 없어 화면 위치로 바꿀 수 없습니다.");
+      pushHistory();
+      setPois((prev) => prev.map((p) => (p.id === poiId ? { ...p, x: svg.x, y: svg.y, angle: r.angle } : p)));
+      setEditingPOI((prev) => (prev && prev.id === poiId ? { ...prev, x: svg.x, y: svg.y, angle: r.angle } : prev));
+      return r.angle;
+    },
+    [selectedMapId, worldToSvg, pushHistory]
+  );
+
   // ── 작업지점 앞 벽 끊기 (출입구) ──
   // 벽으로 통로를 다 막으면 로봇이 랙 지점(R/J)으로 들어갈 수 없다.
   // 작업지점마다 '가장 가까운 벽 한 줄'에만 구멍을 내므로 통로 반대쪽 벽은 온전히 남는다.
@@ -1159,7 +1194,7 @@ export default function MapPage() {
   }, [selectedMapId, pois, lines, polygons, svgToWorld]);
   const [syncMode, setSyncMode] = useState<"map" | "poi">("poi");
   const handleSync = (mode: "map" | "poi" = "poi") => {
-    if (!selectedMappingId) {
+    if (!selectedMappingId && !selectedSlimMap) {
       showInfo("안내", "동기화할 맵을 먼저 선택해 주세요.");
       return;
     }
@@ -1265,9 +1300,11 @@ export default function MapPage() {
     }
   };
 
+  // [맵핑 시작] = slim 맵핑(2026-12-07 — AutoXing 맵핑 창 MappingModal 대신 SlimMapModal).
+  //   로봇은 맵핑 창 안에서 고른다(로봇 연결 불필요). 새 영역은 [저장] 때 만들어진다.
   const handleStartMapping = () => {
-    if (!connectedRobot) {
-      showInfo("안내", "먼저 로봇을 연결해 주세요.");
+    if (!slimRobots.length) {
+      showInfo("안내", "등록된 slim 로봇이 없습니다. 로봇 관리에서 먼저 등록해 주세요.");
       return;
     }
     setMappingSetupOpen(true);
@@ -1277,9 +1314,9 @@ export default function MapPage() {
     setMappingAreaId(areaId);
     setMappingAreaName(areaName);
     setMappingSetupOpen(false);
-    setMappingModalOpen(true);
+    setSlimMapOpen(true);
   };
-  const handleMappingComplete = useCallback(async () => {
+  const handleMappingComplete = useCallback(async (areaIdOverride?: string) => {
     try {
       // 사업장 목록 갱신
       const bizData = await apiFetch<{ total: number; items: BusinessItem[] }>("/api/map/businesses");
@@ -1293,8 +1330,9 @@ export default function MapPage() {
         setAreas(areaData.items);
 
         // 방금 매핑한 영역이 있으면 우선 선택, 없으면 첫 번째 영역
-        const targetAreaId = mappingAreaId && areaData.items.some((a) => String(a.area_id) === mappingAreaId)
-          ? mappingAreaId
+        const wantArea = areaIdOverride ?? mappingAreaId;
+        const targetAreaId = wantArea && areaData.items.some((a) => String(a.area_id) === wantArea)
+          ? wantArea
           : (!selectedArea && areaData.items.length > 0 ? String(areaData.items[0].area_id) : "");
         if (targetAreaId && targetAreaId !== selectedArea) {
           setSelectedArea(targetAreaId);
@@ -1353,7 +1391,19 @@ export default function MapPage() {
     } catch (err) {
       console.error("[맵핑 완료 후 갱신 실패]", err);
     }
-  }, [selectedBusiness, selectedArea]);
+  }, [selectedBusiness, selectedArea, mappingAreaId]);
+  // slim 맵핑 [저장]·[가져오기] 뒤 — 그 영역(사업장이 다르면 사업장도)으로 옮겨 새 맵을 보인다
+  const handleSlimImported = useCallback((_mapId: number, areaId: number) => {
+    const aid = String(areaId);
+    setMappingAreaId(aid);
+    setMapsReloadKey((k) => k + 1);
+    if (mappingBusinessId != null && String(mappingBusinessId) !== selectedBusiness) {
+      setStoredArea(aid);                       // 사업장을 바꾸면 영역 목록 로드가 이 영역을 고른다
+      setSelectedBusiness(String(mappingBusinessId));
+      return;
+    }
+    void handleMappingComplete(aid);
+  }, [mappingBusinessId, selectedBusiness, handleMappingComplete]);
   const handleRemoteImage = () => console.log("Remote Image");
   const handleRemoteControl = () => console.log("Remote Control");
 
@@ -1390,7 +1440,8 @@ export default function MapPage() {
               onRelocalize={handleRelocalize}
               onDelete={handleDelete}
               onCopy={handleCopy}
-              syncDisabled={!selectedMapId || !selectedMappingId}
+              syncDisabled={!selectedMapId || (!selectedMappingId && !selectedSlimMap)}
+              slimMapSelected={!!selectedSlimMap}
               applyDisabled={!selectedArea || !selectedMapId}
               onBusinessCreated={(id, name) => {
                 setBusinesses((prev) => [...prev, { business_id: id, name }]);
@@ -1608,6 +1659,8 @@ export default function MapPage() {
                   onUpdate={handlePOIUpdate}
                   onDelete={handlePOIDelete}
                   getNextNameForType={(t) => nextPoiName(pois, t)}
+                  slimRobots={slimRobots}
+                  onCapture={handlePOICapture}
                   onClose={() => {
                     if (pendingPOIId) {
                       setPois((prev) => prev.filter((p) => p.id !== pendingPOIId));
@@ -1661,26 +1714,27 @@ export default function MapPage() {
             onConfirm={handleMappingSetupConfirm}
           />
 
-          {/* Mapping Modal (real-time mapping UI) */}
-          <MappingModal
-            open={mappingModalOpen}
-            businessId={mappingBusinessId}
-            areaId={mappingAreaId}
+          {/* [맵핑 시작] — slim 맵핑 진행 화면 + 저장·가져오기 (docs/13 결정 7) */}
+          <SlimMapModal
+            open={slimMapOpen}
+            onClose={() => setSlimMapOpen(false)}
+            robots={slimRobots}
+            areaId={/^\d+$/.test(mappingAreaId) ? mappingAreaId : ""}
             areaName={mappingAreaName}
-            connectedRobot={connectedRobot}
-            onClose={() => setMappingModalOpen(false)}
-            onMappingComplete={handleMappingComplete}
+            businessId={mappingBusinessId}
+            onImported={handleSlimImported}
           />
 
           {/* Map Sync Modal (맵을 복수 로봇에 로드) */}
-          {selectedMappingId && selectedMapId && (
+          {(selectedMappingId || selectedSlimMap) && selectedMapId && (
             <MapSyncModal
               open={syncModalOpen}
               onClose={() => setSyncModalOpen(false)}
-              mappingId={selectedMappingId}
+              mappingId={selectedMappingId ?? 0}
               mapId={selectedMapId}
               areaName={areas.find((a) => String(a.area_id) === selectedArea)?.name ?? ""}
               mode={syncMode}
+              slimMap={!!selectedSlimMap}
             />
           )}
 

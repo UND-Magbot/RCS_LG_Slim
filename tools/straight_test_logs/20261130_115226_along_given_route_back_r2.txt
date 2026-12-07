@@ -1,0 +1,9 @@
+시험 20261130_115226_along_given_route_back_r2
+상태 succeeded  move_id=325
+명령 {"type": "along_given_route", "target_x": -1.91, "target_y": 11.96, "target_ori": -0.8916, "route_coordinates": "-5.2775, 16.0450, -1.9100, 11.9600", "detour_tolerance": 0.0, "creator": "s600_straight_test"}
+샘플 228개 (중간 구간 116개)
+최대 편차      1.2 cm
+RMS 편차       0.4 cm
+좌우 교차   0 회
+heading σ     0.71 °
+중간구간    14.0 s

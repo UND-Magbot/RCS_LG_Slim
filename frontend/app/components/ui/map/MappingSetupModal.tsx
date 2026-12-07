@@ -3,7 +3,6 @@
 import { useState, useEffect } from "react";
 import { Modal } from "../Modal";
 import { apiFetch } from "@/lib/api";
-import { useAlert } from "@/lib/context/AlertContext";
 import type { MappingSetupModalProps } from "@/lib/types/map";
 
 let areaCounter = 6;
@@ -19,8 +18,8 @@ export function MappingSetupModal({
   const [selectedBusinessId, setSelectedBusinessId] = useState<number | null>(null);
   const [areaName, setAreaName] = useState("");
   const [existingAreas, setExistingAreas] = useState<AreaItem[]>([]);
-  const [duplicateError, setDuplicateError] = useState(false);
-  const { showInfo } = useAlert();
+  // 이미 있는 영역 이름이면 그 영역에 새 맵을 더한다(slim — 2026-12-07, 저장 실패로 빈 영역만 남았을 때 다시 쓰게)
+  const [existingArea, setExistingArea] = useState<AreaItem | null>(null);
 
   // 사업장 변경 시 해당 영역 목록 로드
   useEffect(() => {
@@ -38,27 +37,21 @@ export function MappingSetupModal({
       });
   }, [selectedBusinessId]);
 
-  // 영역 이름 중복 검사
+  // 영역 이름 — 이미 있으면 그 영역
   useEffect(() => {
     const trimmed = areaName.trim().toLowerCase();
-    if (!trimmed) {
-      setDuplicateError(false);
-      return;
-    }
-    const isDuplicate = existingAreas.some(
-      (a) => a.name.toLowerCase() === trimmed
+    setExistingArea(
+      trimmed ? existingAreas.find((a) => a.name.toLowerCase() === trimmed) ?? null : null
     );
-    setDuplicateError(isDuplicate);
   }, [areaName, existingAreas]);
 
   const handleConfirm = () => {
     if (selectedBusinessId === null || !areaName.trim()) return;
-    if (duplicateError) {
-      showInfo("안내", "이미 존재하는 영역 이름입니다.");
-      return;
-    }
-    const generatedAreaId = `area-${String(areaCounter++).padStart(3, "0")}`;
-    onConfirm(selectedBusinessId, generatedAreaId, areaName.trim());
+    // 있는 영역이면 그 번호(숫자), 새 영역이면 임시 번호(area-NNN — 맵핑 창이 [저장] 때 만든다)
+    const areaId = existingArea
+      ? String(existingArea.area_id)
+      : `area-${String(areaCounter++).padStart(3, "0")}`;
+    onConfirm(selectedBusinessId, areaId, existingArea ? existingArea.name : areaName.trim());
     setSelectedBusinessId(null);
     setAreaName("");
   };
@@ -66,11 +59,11 @@ export function MappingSetupModal({
   const handleClose = () => {
     setSelectedBusinessId(null);
     setAreaName("");
-    setDuplicateError(false);
+    setExistingArea(null);
     onClose();
   };
 
-  const isValid = selectedBusinessId !== null && areaName.trim().length > 0 && !duplicateError;
+  const isValid = selectedBusinessId !== null && areaName.trim().length > 0;
 
   return (
     <Modal open={open} onClose={handleClose} title="맵핑 설정" width="460px">
@@ -96,14 +89,16 @@ export function MappingSetupModal({
         <div className="mapping-setup__field">
           <label className="mapping-setup__label">영역 이름</label>
           <input
-            className={`mapping-setup__input${duplicateError ? " mapping-setup__input--error" : ""}`}
+            className="mapping-setup__input"
             type="text"
-            placeholder="새 영역 이름 입력"
+            placeholder="영역 이름 (새 이름이면 새 영역)"
             value={areaName}
             onChange={(e) => setAreaName(e.target.value)}
           />
-          {duplicateError && (
-            <span className="mapping-setup__error">이미 존재하는 영역 이름입니다.</span>
+          {existingArea && (
+            <span style={{ fontSize: 12, opacity: 0.8 }}>
+              이미 있는 영역입니다 — 이 영역에 새 맵을 더합니다(다른 맵은 맵핑 창에서 비활성으로 돌릴 수 있음).
+            </span>
           )}
         </div>
 

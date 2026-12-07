@@ -130,6 +130,14 @@
       color: #6dd99b;
     }
 
+    /* slim 로봇 상태 줄 (2026-12-07) — robot-info 바로 아래 */
+    .slim-lines { display: flex; flex-direction: column; gap: 6px; margin-top: 10px; font-size: 16px; }
+    .slim-line { color: #9fb0c8; }
+    .slim-warn { color: #ffd36d; font-weight: 700; }
+    .slim-warn.hot { color: #ffd7d3; background: #3a1512; border: 2px solid #b3261e; border-radius: 10px; padding: 8px 12px; font-size: 18px; font-weight: 800; }
+    .slim-alarm { color: #ff8a9c; font-weight: 700; }
+    .slim-offline { color: #ffa46d; font-weight: 700; }
+
     /* POI 그리드 */
     .grid {
       flex: 1;
@@ -723,6 +731,9 @@
       badge.className = "badge " + state.state;
       // 강제 제어는 로봇 IP 있을 때만 활성 (calling/arrived 둘 다 가능)
       forceBtn.disabled = !state.robot_ip;
+      // 2026-12-07 — slim 로봇이면 [강제 제어] 자체를 숨긴다. 안의 잭 업/다운·이동 취소·충전소 복귀·
+      //   대기장소 복귀가 전부 AutoXing API 다(slim 은 /rcs/* 로만 통신 — docs/13). 조작은 콘솔에서.
+      forceBtn.style.display = state.robot_slim ? "none" : "";
 
       // 다음 위치 보낸 후 — 잭업 끝나고 백엔드가 status="moving"으로 전환된 시점 감지
       // (이 위치 입장에서는 prev POI인 자신이 더 이상 arrived가 아니게 됨 → state=empty 또는 다른 세션)
@@ -954,6 +965,32 @@
       document.getElementById("cancel-reserve-btn").onclick = onCancelReserve;
     }
 
+    // ── slim 로봇 상태 줄 (2026-12-07, 4단계) ──────────────────
+    //   서버가 slim 로봇에만 state.robot_slim 을 준다(zone·blocked_s·alarms·phase_text·unreachable).
+    //   zone·blocked_s 는 로봇이 판정한 값이다. AutoXing 로봇이면 빈 문자열.
+    const SLIM_BLOCKED_ALERT_SEC = 20;
+    function slimEsc(s) {
+      return String(s == null ? "" : s).replace(/[&<>"]/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[c]);
+    }
+    function slimInfoHtml() {
+      const r = state && state.robot_slim;
+      if (!r) return "";
+      const out = [];
+      if (r.unreachable) {
+        out.push(`<div class="slim-offline">⚠ 로봇 연결 끊김 (명령은 계속 수행 중일 수 있음)</div>`);
+      } else {
+        if (r.phase_text) out.push(`<div class="slim-line">로봇: ${slimEsc(r.phase_text)}</div>`);
+        if (r.zone === "yellow") out.push(`<div class="slim-warn">서행 구역 — 앞에 장애물</div>`);
+        if (r.zone === "red") out.push(`<div class="slim-alarm">정지 구역 — 앞에 장애물</div>`);
+        if (r.blocked_s != null && r.blocked_s > 0) {
+          const hot = r.blocked_s > SLIM_BLOCKED_ALERT_SEC;
+          out.push(`<div class="slim-warn${hot ? " hot" : ""}">${hot ? "⚠ " : ""}장애물로 정지 ${r.blocked_s}초</div>`);
+        }
+      }
+      for (const a of (r.alarms || [])) out.push(`<div class="slim-alarm">⚠ ${slimEsc(a)}</div>`);
+      return out.length ? `<div class="slim-lines">${out.join("")}</div>` : "";
+    }
+
     function renderCalling(main) {
       main.innerHTML = `
         <div class="robot-info">
@@ -963,6 +1000,7 @@
           </div>
           <div class="battery">${state.robot_battery != null ? state.robot_battery + "%" : "-"}</div>
         </div>
+        ${slimInfoHtml()}
         <div class="panel" style="flex:1; display:flex; align-items:center; justify-content:center">
           <div style="text-align:center; color:#8a93a6; font-size:18px">
             로봇이 도착할 때까지 잠시 기다려주세요...
@@ -1001,6 +1039,7 @@
           </div>
           <div class="battery">${state.robot_battery != null ? state.robot_battery + "%" : "-"}</div>
         </div>
+        ${slimInfoHtml()}
         <div class="panel" style="flex:1; display:flex; flex-direction:column">
           <h2>다음 작업 위치 선택 (점유된 곳 제외)</h2>
           <div class="grid">
@@ -1031,6 +1070,7 @@
           </div>
           <div class="battery">${state.robot_battery != null ? state.robot_battery + "%" : "-"}</div>
         </div>
+        ${slimInfoHtml()}
         <div class="panel" style="flex:1; display:flex; flex-direction:column">
           <h2>경유지 진행 중</h2>
           <div style="flex:1; display:flex; align-items:center; justify-content:center; text-align:center; color:#9fb0c8; font-size:18px; line-height:1.6">

@@ -59,7 +59,11 @@ def sync_laden_flags() -> None:
         rows = db.query(Robot).filter(
             Robot.is_active == True, Robot.ip_address != None      # noqa: E712,E711
         ).all()
-        ips = [r.ip_address for r in rows if r.ip_address]
+        # slim 로봇은 건너뜀 — is_rack_loaded 는 AutoXing 잭 API(/jack 상태)를 읽는다.
+        # slim 의 리프트 상태는 로봇이 /rcs/state 로 알려 준다(docs/13)
+        from app.services import slim_robots
+        ips = [r.ip_address for r in rows
+               if r.ip_address and not slim_robots.is_slim_model(r.model)]
     except Exception:
         logger.warning("[boot_recovery] 적재 플래그 보정 — 로봇 목록 조회 실패")
         return
@@ -112,7 +116,11 @@ def _check_all() -> None:
             Robot.is_active == True, Robot.ip_address != None
         ).all()
         # 필요한 값만 뽑아둔다 (세션 닫은 뒤 접근 방지)
-        infos = [(r.id, r.ip_address) for r in robots]
+        # slim 로봇은 건너뜀 — current-map 설정·set_chassis_pose 는 AutoXing API.
+        # slim 은 로봇이 스스로 맵·위치를 잡는다(관제→로봇은 /rcs/* 네 개만 — docs/13)
+        from app.services import slim_robots
+        infos = [(r.id, r.ip_address) for r in robots
+                 if not slim_robots.is_slim_model(r.model)]
     finally:
         db.close()
     if not infos:
@@ -247,6 +255,12 @@ def relocalize_robot_to_dock(robot_id: int) -> bool:
         if not robot or not robot.ip_address:
             return False
         ip = robot.ip_address
+        # slim 로봇은 건너뜀 — set_chassis_pose(AutoXing 위치재설정)를 보내지 않는다.
+        # slim 의 위치 추정은 로봇이 스스로 한다(docs/13·14)
+        from app.services import slim_robots
+        if slim_robots.is_slim_model(robot.model):
+            logger.info(f"[relocalize] {ip}: slim 로봇 — 위치재조정 생략")
+            return False
         try:
             secret = _find_secret(ip)
         except Exception:

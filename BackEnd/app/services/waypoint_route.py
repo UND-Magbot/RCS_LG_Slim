@@ -685,11 +685,14 @@ def trim_route(coords: str, x: float, y: float) -> str:
         return coords
 
 
-def plan(area_id: Optional[int], sx: float, sy: float,
-         tx: float, ty: float) -> tuple[str, dict]:
-    """`(move_type, create_move 추가 인자)` 를 만든다.
+class _NoRoute(Exception):
+    """`_select` 가 경로를 못 만들었다 — 부르는 쪽이 `_no_route` 로 넘긴다(strict 면 거부)."""
 
-    경유지가 없거나 도움이 안 되면 `("standard", {})` — 기존 동작 그대로.
+
+def _select(area_id: Optional[int], sx: float, sy: float, tx: float, ty: float):
+    """어느 경유지를 거칠지 고른다 — `plan()`(AutoXing 좌표열)과 `plan_via()`(slim 이름 목록)가 공유.
+
+    반환: None = 직행 / (경유지 목록, lead, tail). 못 만들면 `_NoRoute`.
     """
     wps = waypoints(area_id)
     if not wps:
@@ -698,7 +701,7 @@ def plan(area_id: Optional[int], sx: float, sy: float,
         #            그 맵이 활성(is_active) 이 아니다.
         logger.warning("[route] area=%s 에서 경유지(W1,W2…)를 하나도 못 찾음. "
                        "POI 이름이 W+숫자 인지, 로봇 area 와 맵 area 가 같은지 확인", area_id)
-        return _no_route("area=%s 에 경유지가 없다" % area_id, sx, sy, tx, ty)
+        raise _NoRoute("area=%s 에 경유지가 없다" % area_id)
 
     # ★ 출발과 목표의 '가장 가까운 경유지' 가 같으면 경유지를 거치지 않는다.
     #   둘 다 같은 구간 안에 있다는 뜻이라, 경유지를 들르면 지나쳤다 되돌아온다.
@@ -720,7 +723,7 @@ def plan(area_id: Optional[int], sx: float, sy: float,
         # 코앞이면 그냥 간다. 랙 밑 이탈처럼 1~2m 짜리가 여기 해당한다.
         logger.info("[route] 출발·목표가 같은 구간(최근접 경유지 %s, %.2f m) — 직행",
                     wps[nearest_index(wps, sx, sy)]["name"], _d_st)
-        return "standard", {}
+        return None
     elif _same:
         # ★ 경로강제 — 같은 구간이어도 멀면 자율주행으로 내보내지 않는다.
         #   그 경유지를 거쳐서라도 좌표열 위로 다니게 한다.
@@ -765,13 +768,65 @@ def plan(area_id: Optional[int], sx: float, sy: float,
                     ec_start=CHARGER_ENTRY_CANDIDATES if lead else None,
                     ec_goal=CHARGER_ENTRY_CANDIDATES if tail else None)
     if seq is None:
-        return _no_route("경유지 그래프에서 경로를 못 찾음", sx, sy, tx, ty)
+        raise _NoRoute("경유지 그래프에서 경로를 못 찾음")
 
     logger.info("[route] 경유지 %d개 중 %d개 사용 (출발 %.2f,%.2f → 목표 %.2f,%.2f)%s",
                 len(wps), len(seq), sx, sy, tx, ty,
                 ("  충전소 경유지 " + "/".join(
                     x["name"] for x in (lead, tail) if x)) if (lead or tail) else "")
-    return _finish([wps[i] for i in seq], sx, sy, tx, ty, lead=lead, tail=tail)
+    return [wps[i] for i in seq], lead, tail
+
+
+def plan(area_id: Optional[int], sx: float, sy: float,
+         tx: float, ty: float) -> tuple[str, dict]:
+    """`(move_type, create_move 추가 인자)` 를 만든다. (AutoXing)
+
+    경유지가 없거나 도움이 안 되면 `("standard", {})` — 기존 동작 그대로.
+    """
+    try:
+        sel = _select(area_id, sx, sy, tx, ty)
+    except _NoRoute as e:
+        return _no_route(str(e), sx, sy, tx, ty)
+    if sel is None:
+        return "standard", {}
+    seg, lead, tail = sel
+    return _finish(seg, sx, sy, tx, ty, lead=lead, tail=tail)
+
+
+def plan_via(area_id: Optional[int], sx: float, sy: float,
+             tx: float, ty: float) -> list[str]:
+    """slim 로봇용 — 거쳐 갈 경유지 **이름 목록**(`via`). 직행이면 빈 목록 (docs/13 결정 4, docs/11).
+
+    경유지 고르는 규칙은 `plan()` 과 같다(같은 `_select`). 좌표열 대신 이름만 돌려주고,
+    로봇이 그 순서대로 노드바이노드로 지나간다.
+    경로강제(strict_route)가 켜져 있는데 경로를 못 만들면 `RouteUnavailable`.
+    """
+    try:
+        sel = _select(area_id, sx, sy, tx, ty)
+    except _NoRoute as e:
+        _no_route(str(e), sx, sy, tx, ty)      # strict 면 여기서 RouteUnavailable
+        return []
+    if sel is None:
+        return []
+    seg, lead, tail = sel
+    seg = list(seg)
+    # _finish 와 같은 거르기 — 이미 서 있는 첫 경유지, 목표와 같은 자리의 마지막 경유지는 뺀다
+    while seg and math.hypot(seg[0]["x"] - sx, seg[0]["y"] - sy) < ARRIVED_EPS:
+        seg.pop(0)
+    while seg and math.hypot(tx - seg[-1]["x"], ty - seg[-1]["y"]) < ARRIVED_EPS:
+        seg.pop()
+    # ★ 여기서 목록이 비는 것은 '로봇이 이미 그 경유지 위에 서 있다'(또는 목표와 같은 자리)는 뜻이다.
+    #   경로는 그래프가 고른 그대로다 — 남은 구간은 '그 경유지 → 목표' 한 변뿐이다.
+    #   `_finish` 는 이때도 멀면(> DIRECT_MAX_M) 거부하는데(AutoXing), slim 에서는 그러지 않는다.
+    #   2026-12-07 가짜 로봇 시험 [측정]: W1 위에서 강제 종료된 로봇이 4 m 떨어진 R1 으로 못 가고
+    #   배차가 바로 실패했다(tests/test_slim_dispatch.py [5], 약 1/10 확률 — 멈춘 자리에 따라).
+    names = [w["name"] for w in seg]
+    if lead and math.hypot(lead["x"] - sx, lead["y"] - sy) >= ARRIVED_EPS:
+        names.insert(0, lead["name"])
+    if tail and math.hypot(tail["x"] - tx, tail["y"] - ty) >= ARRIVED_EPS:
+        names.append(tail["name"])
+    logger.info("[route] slim via %s → 목표(%.2f, %.2f)", "→".join(names) or "(직행)", tx, ty)
+    return names
 
 
 def approach_point(area_id: Optional[int], tx: float, ty: float) -> Optional[dict]:

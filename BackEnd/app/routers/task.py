@@ -38,6 +38,15 @@ router = APIRouter(prefix="/api/tasks", tags=["작업 관리"])
 # 경로(Route) CRUD
 # ══════════════════════════════════════
 
+_SLIM_TASK_MSG = ("slim 로봇은 경로·스케줄 작업을 지원하지 않습니다 — 이 기능은 AutoXing 이동·잭 경로"
+                  "(run_route_job)입니다. slim 은 배송(R→J) 호출만 지원합니다(docs/13)")
+
+
+def _is_slim_robot(robot) -> bool:
+    from app.services import slim_robots
+    return bool(robot) and slim_robots.is_slim_model(getattr(robot, "model", None))
+
+
 def _route_to_response(route: TaskRoute) -> dict:
     waypoints = []
     for wp in route.waypoints:
@@ -208,6 +217,8 @@ def api_create_task(data: ScheduledTaskCreate, db: Session = Depends(get_db)):
     robot = db.query(Robot).filter(Robot.id == data.robot_id).first()
     if not robot:
         raise HTTPException(404, "로봇을 찾을 수 없습니다")
+    if _is_slim_robot(robot):
+        raise HTTPException(400, _SLIM_TASK_MSG)
 
     task = ScheduledTask(
         name=data.name,
@@ -289,6 +300,8 @@ def api_run_task_now(task_id: int, db: Session = Depends(get_db)):
     task = db.query(ScheduledTask).filter(ScheduledTask.id == task_id).first()
     if not task:
         raise HTTPException(404, "작업을 찾을 수 없습니다")
+    if _is_slim_robot(db.query(Robot).filter(Robot.id == task.robot_id).first()):
+        raise HTTPException(400, _SLIM_TASK_MSG)
     safe_thread(target=execute_scheduled_task, args=(task_id,), name=f"task-run-{task_id}").start()
     return {"message": "작업 실행 시작", "task_id": task_id}
 
@@ -309,6 +322,8 @@ def api_manual_run(data: ManualRunRequest, db: Session = Depends(get_db)):
     robot = db.query(Robot).filter(Robot.id == data.robot_id).first()
     if not robot or not robot.ip_address:
         raise HTTPException(404, "로봇을 찾을 수 없습니다")
+    if _is_slim_robot(robot):
+        raise HTTPException(400, _SLIM_TASK_MSG)
 
     # 로봇이 이미 작업 중인지 체크
     from app.services.jack_service import get_job_status
@@ -423,6 +438,8 @@ def api_manual_run_pois(data: ManualRunPoisRequest, db: Session = Depends(get_db
     robot = db.query(Robot).filter(Robot.id == data.robot_id).first()
     if not robot or not robot.ip_address:
         raise HTTPException(404, "로봇을 찾을 수 없습니다")
+    if _is_slim_robot(robot):
+        raise HTTPException(400, _SLIM_TASK_MSG)
 
     # 로봇이 이미 작업 중인지 체크
     from app.services.jack_service import get_job_status
@@ -564,6 +581,9 @@ def api_manual_run_batch(data: ManualRunBatchRequest, db: Session = Depends(get_
         robot = db.query(Robot).filter(Robot.id == a.robot_id).first()
         if not robot or not robot.ip_address:
             skipped.append({"robot_id": a.robot_id, "reason": "로봇을 찾을 수 없습니다"})
+            continue
+        if _is_slim_robot(robot):
+            skipped.append({"robot_id": a.robot_id, "reason": _SLIM_TASK_MSG})
             continue
         if get_job_status(robot.ip_address):
             skipped.append({"robot_id": a.robot_id, "reason": "로봇이 이미 작업 중입니다"})

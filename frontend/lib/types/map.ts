@@ -2,7 +2,8 @@ export type MapTool = "select" | "point" | "jackPoint" | "line" | "curveLine" | 
 
 export type POIType = "waypoint" | "standby" | "charging" | "firewall" | "jack";
 
-export type RackSize = "S600" | "S300" | "LG" | "LG2";
+// AutoXing 렉 크기 4종 + slim 렉 이름(로봇 carts.yaml 의 이름, 예: "대차1"). DB rack_size 칸(최대 10자)
+export type RackSize = "S600" | "S300" | "LG" | "LG2" | (string & {});
 
 export type LoadType = "normal" | "heavy";
 
@@ -144,6 +145,10 @@ export type POIEditPopupProps = {
   onClose: () => void;
   /** 유형이 바뀌면 자동으로 그 유형의 다음 이름(C1/J2/R3/W4) 으로 변경. */
   getNextNameForType?: (type: POIType) => string;
+  /** slim 로봇 목록 — 있으면 [로봇으로 찍기] 를 보여 준다 */
+  slimRobots?: { id: number; name: string }[];
+  /** [로봇으로 찍기] — 로봇이 선 자리로 이 POI 를 옮기고 실측 방향(rad)을 돌려준다. 실패는 throw */
+  onCapture?: (poiId: string, robotId: number, kind: "charger" | "cart" | "point", cart?: string) => Promise<number>;
 };
 
 export type LineDirectionPopupProps = {
@@ -189,4 +194,6 @@ export type MapSyncModalProps = {
   onSyncComplete?: () => void;
   /** 툴바에서 어떤 버튼으로 열었는지 — "poi": overlay만(빠름) / "map": 맵 전체(재시작) */
   mode?: "map" | "poi";
+  /** slim 지도 맵 — [맵 동기화] 하나로 지도(다를 때만)·POI·구역을 보낸다 (docs/13 §4-3) */
+  slimMap?: boolean;
 };

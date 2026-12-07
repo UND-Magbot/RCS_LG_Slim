@@ -5,3 +5,4 @@ from app.models.alarm_log import AlarmLog
 from app.models.activity_log import ActivityLog
 from app.models.task import TaskRoute, TaskRouteWaypoint, ScheduledTask, TaskHistory
 from app.models.dispatch import DispatchSession, TabletSlot, JobPoint, DispatchJobLog
+from app.models.slim import SlimMapBundle, SlimMapLink

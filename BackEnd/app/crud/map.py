@@ -1,3 +1,4 @@
+from typing import Optional
 import json
 import logging
 
@@ -242,9 +243,21 @@ def delete_area(db: Session, area_id: int) -> dict:
 
 # ── RobotMap CRUD ─────────────────────────────────────────────
 
+def _slim_map_name(rm: RobotMap) -> Optional[str]:
+    """slim 로봇 지도에 연결된 맵이면 그 로봇 지도 이름(slim_map_links). 아니면 None."""
+    from sqlalchemy.orm import object_session
+    from app.models.slim import SlimMapLink
+    sess = object_session(rm)
+    if sess is None:
+        return None
+    link = sess.query(SlimMapLink).filter(SlimMapLink.map_id == rm.id).first()
+    return link.robot_map_name if link else None
+
+
 def _map_to_response(rm: RobotMap) -> dict:
     return {
         "id": rm.id,
+        "slim_map": _slim_map_name(rm),
         "business_id": rm.business_id,
         "area_id": rm.area_id,
         "robot_sn": rm.robot_sn,

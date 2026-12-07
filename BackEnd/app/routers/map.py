@@ -22,6 +22,8 @@ from app.crud.activity_log import log_activity
 from app.models.robot import Robot
 from app.models.map import RobotMap, Business, Area, MapPolygon, MapPOI
 from app.routers.robot import DEFAULT_SECRET
+from app.services import slim_robots, slim_poi_sync, slim_map
+from app.robot_api import slim_driver as _sd
 
 
 def _get_robots_from_db(db) -> list[dict]:
@@ -244,15 +246,62 @@ def _correct_map_grid_origin(db: Session, map_id: int) -> bool:
         return False
 
 
-def _build_charging_overlay_features(charging_pois: list) -> list[dict]:
+# ── 충전기 종류·사용 로봇 (2026-11-30) ─────────────────────────────
+#   AutoXing 이 직접 만든 충전기 오버레이(.114 맵 "Charging pile")를 보면 충전기마다
+#     · subtype   — 충전기 전압 종류. S600(crawler_heavy, 48V 배터리) = "48v", 그 외 = "24v"
+#     · deviceIds — 이 충전기를 쓰는 로봇 일련번호 목록
+#   를 적는다. 종전에는 모든 충전기를 "24v" · deviceIds=None 으로 보내서 S600 이 자기 충전기를
+#   구분하지 못했다(.105 충전 실패 2건, 2026-11-30 13:42·13:53).
+#   여기서는 **그 충전소를 자기 충전소(robots.charging_id)로 지정한 로봇**으로 정한다.
+#   지정한 로봇이 없으면 종전과 같다("24v", deviceIds 없음).
+CHARGER_SUBTYPE_BY_MODEL = {"crawler_heavy": "48v"}   # 나머지 기종은 전부 24v
+CHARGER_SUBTYPE_DEFAULT = "24v"
+
+
+def _charger_users(db: Optional[Session], poi_ids: list[int]) -> dict[int, list]:
+    """충전소 POI id → 그 충전소를 자기 충전소로 지정한 로봇 목록 (비활성 포함).
+
+    충전기 종류(subtype)는 물리적인 충전기의 속성이라 비활성 로봇도 기종 판단에 넣는다.
+    deviceIds 에는 활성 로봇만 넣는다(_build_charging_overlay_features).
+    """
+    if db is None or not poi_ids:
+        return {}
+    out: dict[int, list] = {}
+    try:
+        rows = db.query(Robot).filter(Robot.charging_id.in_(poi_ids)).all()
+        for r in rows:
+            out.setdefault(int(r.charging_id), []).append(r)
+    except Exception as e:
+        logger.warning(f"[sync] 충전소 사용 로봇 조회 실패(종전 값으로 보냄): {e}")
+    return out
+
+
+def _charger_subtype(robots: list) -> str:
+    """사용 로봇 중 48V 기종(S600)이 있으면 "48v", 아니면 "24v"."""
+    for r in robots or []:
+        st = CHARGER_SUBTYPE_BY_MODEL.get(str(r.model or ""))
+        if st:
+            return st
+    return CHARGER_SUBTYPE_DEFAULT
+
+
+def _build_charging_overlay_features(charging_pois: list,
+                                     db: Optional[Session] = None) -> list[dict]:
     """충전소 POI 목록을 로봇 오버레이용 GeoJSON Feature 리스트로 변환.
 
     각 충전소마다 2개의 Feature를 생성:
-    - 충전소 (type "9"): 충전기 위치
-    - 도킹 포인트 (type "36"): 로봇이 도킹하는 위치 (충전소 yaw 방향 0.9m 앞)
+    - 충전소 (type "9"): 충전기 위치. subtype(24v/48v)·deviceIds 는 사용 로봇으로 정한다
+    - 도킹 포인트 (type "36"): 로봇이 도킹하는 위치
     """
+    users = _charger_users(db, [p.id for p in charging_pois if getattr(p, "id", None)])
     features = []
     for poi in charging_pois:
+        robots = users.get(getattr(poi, "id", None), [])
+        subtype = _charger_subtype(robots)
+        device_ids = [r.serial_number for r in robots
+                      if r.serial_number and r.is_active] or None
+        if robots:
+            logger.info(f"[sync] 충전소 {poi.name} — {subtype}, 사용 로봇 {device_ids}")
         charger_id = uuid.uuid4().hex[:24]
         docking_id = uuid.uuid4().hex[:24]
 
@@ -284,11 +333,11 @@ def _build_charging_overlay_features(charging_pois: list) -> list[dict]:
                 "coordinates": [charger_x, charger_y],
             },
             "properties": {
-                "deviceIds": None,
+                "deviceIds": device_ids,
                 "dockingPointId": docking_id,
                 "mapOverlay": True,
                 "name": poi_name,
-                "subtype": "24v",
+                "subtype": subtype,
                 "type": "9",
                 "yaw": charger_yaw,
             },
@@ -485,9 +534,12 @@ def api_get_robots_for_map(db: Session = Depends(get_db)):
         "total": len(robots),
         "items": [
             {
+                "id": r.id,
                 "sn": r.serial_number,
                 "name": r.name,
                 "ip_address": r.ip_address,
+                "model": r.model,
+                "is_slim": slim_robots.is_slim_model(r.model),
             }
             for r in robots
         ],
@@ -1323,6 +1375,10 @@ def api_sync_map_to_robot(map_id: int, body: dict, db: Session = Depends(get_db)
     sync_method = body.get("method", "patch")  # "patch" or "full"
     if not robot_ip:
         raise HTTPException(status_code=400, detail="robot_ip는 필수입니다.")
+    if slim_robots.is_slim_ip(robot_ip):
+        # docs/13 결정 7 — 지도는 로봇이 기준이다. 관제가 로봇에 지도를 넣지 않는다
+        raise HTTPException(status_code=400,
+                            detail="slim 로봇에는 지도를 올리지 않습니다 — [POI 동기화]를 쓰세요")
 
     target_secret = _find_secret(robot_ip)
     target_robot = db.query(Robot).filter(Robot.ip_address == robot_ip).first()
@@ -1443,7 +1499,7 @@ def api_sync_map_to_robot(map_id: int, body: dict, db: Session = Depends(get_db)
         new_charging = []
         charging_pois = get_charging_pois(db, map_id)
         if charging_pois:
-            new_charging = _build_charging_overlay_features(charging_pois)
+            new_charging = _build_charging_overlay_features(charging_pois, db)
             logger.info(f"[sync] 충전소 POI {len(charging_pois)}개 → Feature {len(new_charging)}개 (DB)")
         else:
             new_charging = existing_charging
@@ -1838,6 +1894,8 @@ def api_sync_overlays_to_robot(map_id: int, body: dict, db: Session = Depends(ge
     robot_ip = body.get("robot_ip")
     if not robot_ip:
         raise HTTPException(status_code=400, detail="robot_ip는 필수입니다.")
+    if slim_robots.is_slim_ip(robot_ip):
+        return _slim_sync_pois(map_id, robot_ip)
 
     target_secret = _find_secret(robot_ip)
 
@@ -1846,7 +1904,7 @@ def api_sync_overlays_to_robot(map_id: int, body: dict, db: Session = Depends(ge
     charging_features = []
     charging_pois = get_charging_pois(db, map_id)
     if charging_pois:
-        charging_features = _build_charging_overlay_features(charging_pois)
+        charging_features = _build_charging_overlay_features(charging_pois, db)
 
     # DB에서 가상벽 overlay
     fw_features = []
@@ -2111,11 +2169,204 @@ def api_save_map_elements(map_id: int, body: dict, db: Session = Depends(get_db)
                 logger.warning(f"[remap] 매칭 실패 POI: {remap_result['missing']}")
         except Exception as e:
             logger.warning(f"[remap] 자동 재매핑 실패: {e}")
+        # slim — 로봇 지도에 연결된 맵이면 버전을 올리고 같은 area 의 slim 로봇에 POI 를 보낸다
+        #   (백그라운드. 로봇이 작업 중이라 거절하면 다음 명령 전에 slim_poi_sync.ensure 가 다시 보낸다)
+        try:
+            if slim_poi_sync.bump(map_id) is not None:
+                slim_poi_sync.sync_area_robots_bg(map_id)
+        except Exception as e:
+            logger.warning(f"[slim-poi] 저장 후 버전 올림 실패: {e}")
         return result
     except HTTPException:
         raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"맵 요소 저장 에 실패했습니다: {e}")
+
+
+def _slim_sync_pois(map_id: int, robot_ip: str) -> dict:
+    """[맵 동기화] (slim) — 지도 묶음·지도 바꾸기·POI 전체·구역 (docs/13 §4-3 ④, 결정 7 개정).
+
+    지도가 이미 같으면 POI 만 보낸다 — 예전 [POI 동기화]와 같은 일이다.
+    관제에 지도 묶음이 없는 맵(AutoXing 맵 등)은 not_slim_map 으로 거절한다.
+    """
+    try:
+        res = slim_map.push_map(map_id, robot_ip)
+    except slim_poi_sync.SyncRefused as e:
+        status_code = 400 if e.code in ("bad_poi", "not_found", "bad_request", "not_slim_map") else 409
+        raise HTTPException(status_code=status_code, detail=f"[{e.code}] {e.message}")
+    area_note = _slim_bind_area(map_id, robot_ip)
+    if area_note:
+        res["message"] = f"{res['message']} / {area_note}"
+        res["area_changed"] = True
+    log_activity("map", "slim_map_sync", f"{robot_ip} {res['message']}", source="api_sync_overlays")
+    return res
+
+
+def _slim_bind_area(map_id: int, robot_ip: str) -> str:
+    """POI 를 받은 slim 로봇의 구역을 그 맵의 구역으로 — AutoXing 은 [맵 동기화]가 하던 일.
+
+    구역이 비어 있으면 [저장] 뒤 자동 POI 전송(slim_poi_sync.sync_area_robots)과 배차에서 빠진다.
+    바뀌었으면 화면에 보일 문장을, 그대로면 "" 를 돌려준다.
+    """
+    from app.database import SessionLocal
+    db = SessionLocal()
+    try:
+        rm = db.query(RobotMap).filter(RobotMap.id == map_id).first()
+        robot = db.query(Robot).filter(Robot.ip_address == robot_ip, Robot.is_active == True).first()  # noqa: E712
+        if not rm or rm.area_id is None or not robot:
+            return ""
+        new_area = str(rm.area_id)
+        if robot.area_id == new_area:
+            return ""
+        old_area = robot.area_id
+        robot.area_id = new_area
+        db.commit()
+        area = db.query(Area).filter(Area.area_id == rm.area_id).first()
+        logger.info(f"[slim-sync] {robot.name} area_id {old_area} → {new_area} (맵 #{map_id})")
+        return f"로봇 구역을 '{area.name if area else new_area}' 로 지정"
+    except Exception as e:
+        db.rollback()
+        logger.warning(f"[slim-sync] {robot_ip} 구역 지정 실패: {e}")
+        return ""
+    finally:
+        db.close()
+
+
+def _slim_robot_or_404(db: Session, robot_id: int) -> Robot:
+    robot = db.query(Robot).filter(Robot.id == robot_id, Robot.is_active == True).first()  # noqa: E712
+    if not robot or not robot.ip_address:
+        raise HTTPException(status_code=404, detail="로봇을 찾지 못했습니다.")
+    if not slim_robots.is_slim_model(robot.model):
+        raise HTTPException(status_code=400, detail="slim 로봇이 아닙니다.")
+    return robot
+
+
+@router.get("/slim/{robot_id}/mapping-status")
+def api_slim_mapping_status(robot_id: int, db: Session = Depends(get_db)):
+    """맵핑 화면(결정 7) — 로봇 지도·맵핑 상태. 화면이 2초마다 부른다. `map.seq` 가 바뀌면 그림을 다시 받는다."""
+    robot = _slim_robot_or_404(db, robot_id)
+    try:
+        return slim_map.robot_map_view(robot.ip_address)
+    except _sd.SlimUnreachable as e:
+        raise HTTPException(status_code=409, detail=f"[unreachable] 로봇에 닿지 않습니다 — {e}")
+    except _sd.SlimError as e:
+        raise HTTPException(status_code=409, detail=f"[{e.code}] {e.message}")
+
+
+@router.get("/slim/{robot_id}/map.png")
+def api_slim_map_png(robot_id: int, seq: Optional[str] = None, db: Session = Depends(get_db)):
+    """로봇 지도 그림 그대로(맵핑 중이면 진행 중 지도 [추정]). seq 는 브라우저 캐시를 피하려는 값일 뿐."""
+    robot = _slim_robot_or_404(db, robot_id)
+    try:
+        png = _sd.map_png(robot.ip_address)
+    except _sd.SlimError as e:
+        raise HTTPException(status_code=409, detail=f"[{e.code}] {e.message}")
+    return Response(content=png, media_type="image/png", headers={"Cache-Control": "no-store"})
+
+
+@router.post("/slim/import")
+def api_slim_import_map(body: dict, db: Session = Depends(get_db)):
+    """[로봇 지도 가져오기] — body: { robot_id, area_id, deactivate_others?: bool }
+
+    로봇의 지금 지도를 그 구역의 맵으로 저장한다. 같은 지도 이름으로 이미 가져온 맵이 있으면 그림·원점만 새로 고친다.
+    """
+    robot = _slim_robot_or_404(db, body.get("robot_id"))
+    area_id = body.get("area_id")
+    if not area_id:
+        raise HTTPException(status_code=400, detail="area_id 는 필수입니다.")
+    try:
+        res = slim_map.import_map(robot.ip_address, int(area_id),
+                                  deactivate_others=bool(body.get("deactivate_others")),
+                                  name=(body.get("name") or None))
+    except slim_map.ImportRefused as e:
+        raise HTTPException(status_code=409, detail=f"[{e.code}] {e.message}")
+    except _sd.SlimError as e:
+        raise HTTPException(status_code=409, detail=f"[{e.code}] {e.message}")
+    log_activity("map", "slim_map_import", f"{robot.name}: {res['message']}", source="api_slim_import_map")
+    return res
+
+
+@router.post("/slim/{robot_id}/mapping")
+def api_slim_mapping(robot_id: int, body: dict, db: Session = Depends(get_db)):
+    """맵핑 조작 (docs/13 §4-4) — body: { action: start|pause|resume|save|stop, name?, area_id?, deactivate_others? }
+
+    로봇은 스스로 움직이지 않는다 — 사람이 몰거나 민다.
+    save 는 저장이 끝나면 바로 그 지도(그림·원점·지도 묶음)를 area_id 구역의 맵으로 가져온다.
+    """
+    robot = _slim_robot_or_404(db, robot_id)
+    action = body.get("action")
+    name = (body.get("name") or "").strip() or None
+    area_id = body.get("area_id")
+    if action == "save" and not area_id:
+        raise HTTPException(status_code=400, detail="저장하려면 구역(area_id)이 필요합니다.")
+    try:
+        res = slim_map.mapping_control(robot.ip_address, action, name)
+        if action == "save":
+            res["import"] = slim_map.import_map(robot.ip_address, int(area_id),
+                                                deactivate_others=bool(body.get("deactivate_others")),
+                                                name=name)
+            res["message"] = f"'{name}' 저장 — {res['import']['message']}"
+    except slim_map.ImportRefused as e:
+        raise HTTPException(status_code=409, detail=f"[{e.code}] {e.message}")
+    except _sd.SlimError as e:
+        raise HTTPException(status_code=409, detail=f"[{e.code}] {e.message}")
+    log_activity("map", "slim_mapping", f"{robot.name}: 맵핑 {action} {name or ''} {res.get('message', '')}",
+                 source="api_slim_mapping")
+    return res
+
+
+@router.get("/slim/{robot_id}/carts")
+def api_slim_carts(robot_id: int, db: Session = Depends(get_db)):
+    """맵 편집기 랙 위치의 [렉 이름] 선택지 — 로봇 carts.yaml 의 렉 규격(GET /carts/specs, 조회만)."""
+    robot = _slim_robot_or_404(db, robot_id)
+    try:
+        return {"carts": _sd.cart_specs(robot.ip_address)}
+    except _sd.SlimUnreachable as e:
+        raise HTTPException(status_code=409, detail=f"[unreachable] 로봇에 닿지 않습니다 — {e}")
+    except _sd.SlimError as e:
+        raise HTTPException(status_code=409, detail=f"[{e.code}] {e.message}")
+
+
+@router.get("/slim/default-map-name")
+def api_slim_default_map_name():
+    """[저장] 창의 기본 이름 — map_MMDD_HHMM (로봇 웹과 같은 꼴)."""
+    return {"name": slim_map.default_map_name()}
+
+
+@router.post("/maps/{map_id}/slim/capture")
+def api_slim_capture(map_id: int, body: dict, db: Session = Depends(get_db)):
+    """[로봇으로 찍기] — 로봇이 지금 선 자리에서 POI 를 실측한다 (docs/13 §4-2, 결정 6).
+
+    body: { robot_id: int, kind: "charger"|"cart"|"point", cart?: str }
+    반환: { worldX, worldY, angle, note, robot_map }
+
+    DB 에는 쓰지 않는다 — 맵 편집기가 그 POI 자리를 이 값으로 옮기고, 사람이 [저장] 하면
+    평소대로 저장 → (연결된 맵이면) 로봇에 POI 를 다시 보낸다.
+    """
+    robot = db.query(Robot).filter(Robot.id == body.get("robot_id"), Robot.is_active == True).first()  # noqa: E712
+    if not robot or not robot.ip_address:
+        raise HTTPException(status_code=404, detail="로봇을 찾지 못했습니다.")
+    if not slim_robots.is_slim_model(robot.model):
+        raise HTTPException(status_code=400, detail="slim 로봇만 [로봇으로 찍기]를 지원합니다.")
+    kind = body.get("kind")
+    if kind not in ("charger", "cart", "point"):
+        raise HTTPException(status_code=400, detail="kind 는 charger · cart · point")
+
+    st = _sd.get_state(robot.ip_address)
+    if st is None:
+        raise HTTPException(status_code=409, detail="[unreachable] 로봇에 닿지 않습니다.")
+    link = db.query(slim_poi_sync.SlimMapLink).filter(slim_poi_sync.SlimMapLink.map_id == map_id).first()
+    if link and link.robot_map_name and st.get("map") != link.robot_map_name:
+        raise HTTPException(
+            status_code=409,
+            detail=f"[map_mismatch] 이 맵은 로봇 지도 '{link.robot_map_name}' 기준인데 "
+                   f"로봇은 '{st.get('map')}' 을 쓰고 있습니다.")
+    try:
+        res = _sd.poi_capture(robot.ip_address, kind, cart=(body.get("cart") or None))
+    except _sd.SlimError as e:
+        raise HTTPException(status_code=409, detail=f"[{e.code}] {e.message}")
+    return {"worldX": float(res["x"]), "worldY": float(res["y"]), "angle": float(res["yaw"]),
+            "note": res.get("note", ""), "robot_map": st.get("map")}
 
 
 @router.get("/maps/{map_id}/elements")
@@ -2402,6 +2653,39 @@ def api_get_mapping_by_id(robot_ip: str, mapping_id: int):
 
 # ── WebSocket: 실시간 맵핑 데이터 중계 ───────────────────────
 
+SLIM_WS_PERIOD = 0.25   # 화면으로 보내는 주기. 로봇에는 묻지 않는다(slim_state_poller 캐시)
+
+
+async def _ws_slim_pose(websocket: WebSocket, robot_ip: str) -> None:
+    """slim 로봇 — `/rcs/state` 캐시로 AutoXing `/tracked_pose` 와 같은 모양을 보낸다.
+
+    화면(모니터링·맵 편집기)은 `{"topic":"/tracked_pose","pos":[x,y],"ori":yaw}` 를 기대한다 — 그대로 맞춘다.
+    상태 전체는 `{"topic":"/rcs/state", ...}` 로 같이 보낸다(쓰는 화면만 쓴다).
+    """
+    last_t = None
+    try:
+        while True:
+            st = _sd.last_state(robot_ip)
+            if st and st.get("t") != last_t and _sd.is_online(robot_ip):
+                last_t = st.get("t")
+                pose = st.get("pose") or {}
+                if "x" in pose and "y" in pose:
+                    await websocket.send_text(json.dumps({
+                        "topic": "/tracked_pose",
+                        "pos": [pose["x"], pose["y"]],
+                        "ori": pose.get("yaw", 0.0),
+                    }))
+                await websocket.send_text(json.dumps({"topic": "/rcs/state", **st}, ensure_ascii=False))
+            try:
+                await asyncio.wait_for(websocket.receive_text(), timeout=SLIM_WS_PERIOD)
+            except asyncio.TimeoutError:
+                pass
+    except WebSocketDisconnect:
+        logger.info(f"[ws_slim] 클라이언트 연결 종료 ({robot_ip})")
+    except Exception as e:
+        logger.warning(f"[ws_slim] 오류 ({robot_ip}): {e}")
+
+
 @router.websocket("/ws/{robot_ip}")
 async def ws_map_relay(websocket: WebSocket, robot_ip: str, topics: Optional[str] = Query(None)):
     """
@@ -2417,6 +2701,10 @@ async def ws_map_relay(websocket: WebSocket, robot_ip: str, topics: Optional[str
     secret = DEFAULT_SECRET
 
     await websocket.accept()
+
+    if slim_robots.is_slim_ip(robot_ip):
+        await _ws_slim_pose(websocket, robot_ip)
+        return
 
     topic_list = [t.strip() for t in topics.split(",")] if topics else None
     relay = RobotWSRelay(robot_ip, secret, topics=topic_list)

@@ -76,7 +76,11 @@ def _robot_ips() -> list[str]:
             Robot.is_active == True,      # noqa: E712
             Robot.ip_address != None,     # noqa: E711
         ).all()
-        return [r.ip_address for r in rows if r.ip_address]
+        # slim 로봇은 건너뜀 — /chassis/status 는 AutoXing API.
+        # slim 의 비상정지 상태는 /rcs/state 로 받는다(docs/13, 상태 폴러 쪽)
+        from app.services import slim_robots
+        return [r.ip_address for r in rows
+                if r.ip_address and not slim_robots.is_slim_model(r.model)]
     except Exception:
         logger.warning("[estop] 로봇 목록 조회 실패 — 직전 목록 유지")
         return []

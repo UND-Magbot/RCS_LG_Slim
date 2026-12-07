@@ -27,6 +27,8 @@ from app.models.map import MapPOI, RobotMap
 from app.models.robot import Robot, RobotStatus
 from app.crud import dispatch as dispatch_crud
 from app.services import jack_service
+from app.services import slim_delivery, slim_robots
+from app.robot_api import slim_driver as _sd
 from app.services import notice_service
 from app.services import waypoint_route
 from app.services.thread_utils import safe_thread
@@ -157,6 +159,11 @@ def cancel_followup(robot_id: int, why: str = "사용자 명령",
     logger.warning("[dispatch] 후속 동작 중단 요청 — robot=%s (%s)", robot_id, why)
     try:
         r = _load_robot(robot_id)
+        if r and r.ip_address and slim_robots.is_slim_model(r.model):
+            # slim — AutoXing 감속·이동 취소·속도 복구를 보내지 않는다.
+            #   slim 후속 처리(_slim_force_followup_body)의 charge 는 should_stop 으로
+            #   _followup_cancel 을 보고 있다가 스스로 명령을 취소한다(slim_driver.run_cmd)
+            return True
         if r and r.ip_address:
             # 여기도 사용자가 세우는 경우다 — 급정거하지 않게 먼저 감속시킨다
             # (force_clear 와 같은 이유. 그 주석 참조)
@@ -318,7 +325,34 @@ def _persist_live_battery(items: list[dict]) -> None:
 
 
 def _live_probe(ips: list[str]) -> set[str]:
-    """실제 라이브 조회 → 캐시·배터리 반영. 온라인으로 판정된 IP 집합을 돌려준다."""
+    """실제 라이브 조회 → 캐시·배터리 반영. 온라인으로 판정된 IP 집합을 돌려준다.
+
+    slim 로봇은 `/rcs/state` 로 판정한다(docs/13 §2). 나머지는 종전 AutoXing 라이브 조회.
+    """
+    slim = slim_robots.slim_ip_set(ips)
+    online: set[str] = set()
+    if slim:
+        items = []
+        for ip in slim:
+            st = _sd.get_state(ip)
+            if st is not None:
+                online.add(ip)
+                soc = (st.get("battery") or {}).get("soc")
+                if soc is not None:
+                    items.append({"IP": ip, "POWER(%)": f"{soc}%"})
+        _persist_live_battery(items)
+    others = [ip for ip in ips if ip not in slim]
+    if others:
+        online |= _live_probe_autoxing(others)
+    ts = time.time()
+    with _live_cache_lock:
+        for ip in ips:
+            _live_ip_cache[ip] = (ts, ip in online)
+    return online
+
+
+def _live_probe_autoxing(ips: list[str]) -> set[str]:
+    """AutoXing 로봇 라이브 조회 (전환 기간 — 4단계에서 걷어낸다)."""
     try:
         from app.robot_api.robot_live_service import fetch_all_robots_live
         from app.routers.robot import DEFAULT_SECRET
@@ -329,11 +363,6 @@ def _live_probe(ips: list[str]) -> set[str]:
     except Exception as e:
         logger.warning(f"[live] 라이브 체크 실패(무시 — 전부 온라인 취급): {e}")
         online = set(ips)
-
-    ts = time.time()
-    with _live_cache_lock:
-        for ip in ips:
-            _live_ip_cache[ip] = (ts, ip in online)
     return online
 
 
@@ -513,6 +542,8 @@ def _held_by_jack(robot_id: int) -> bool:
         return False
     if not ip:
         return False
+    if slim_robots.is_slim_ip(ip):
+        return slim_delivery.held(ip)
     try:
         if jack_service.is_laden(ip) or not jack_service.jack_settled(ip):
             # 콘솔이 몇 초마다 가용을 물으므로 info 로 찍으면 로그가 덮인다
@@ -1651,6 +1682,15 @@ def start_session(robot_id: int, first_poi_id: int, with_rack: bool = True) -> t
     if not poi:
         return False, "첫 작업 POI 조회 실패"
 
+    # slim 로봇은 배송 모드만 — 아래 '모드 선택' 에서 job_points 매핑이 없으면(또는 렉 없이 호출이면)
+    # 인터랙티브 _worker_loop(AutoXing 이동·잭 경로)로 가므로, 슬롯·DB 세션을 만들기 전에 거절한다.
+    # 판정 조건은 아래 '모드 선택' 과 같아야 한다(with_rack 이고 매핑이 있을 때만 배송 모드).
+    from app.services import slim_robots
+    if slim_robots.is_slim_model(robot.model) and not (with_rack and job_mapping_for_poi(first_poi_id)):
+        logger.warning(f"[dispatch] slim 로봇 인터랙티브 배차 거절 — robot={robot_id} poi={first_poi_id} "
+                       f"with_rack={with_rack}")
+        return False, "slim 로봇은 배송(R→J) 호출만 지원 — 인터랙티브 모드는 아직"
+
     # 서빙 로봇은 잭 동작 없음 + 렉 개념 무의미
     use_jack = (robot.robot_type != "serving")
     eff_with_rack = with_rack if use_jack else False
@@ -1822,6 +1862,8 @@ def force_clear(robot_id: int, after: str = "hold") -> tuple[bool, str]:
       — 놓인 랙은 작업자가 직접 치운다. 랙을 들고 있지 않으면 잭 조작을 건너뛴다.
     """
     worker = _get_worker(robot_id)
+    if worker and slim_robots.is_slim_ip(worker.robot_ip):
+        return _force_clear_slim(worker, robot_id, after)
     if worker:
         # ★ 2026-09-29 현장 사고 — 강제 종료 뒤 로봇을 움직이는 주체가 둘이 됐다.
         #   종전에는 [현재 JOB 강제 종료]에서 워커가 죽으면서(finally) **곧바로 대기
@@ -1930,6 +1972,113 @@ def force_clear(robot_id: int, after: str = "hold") -> tuple[bool, str]:
 #   안정화 대기(8초) 중에는 중지 신호를 못 본다. 10초로는 워커가 살아 있는 채로
 #   후속 처리가 로봇을 움직이기 시작했다. 넘겨도 이제는 진행하지 않고 멈춘다.
 FOLLOWUP_WORKER_WAIT_SEC = 60.0
+
+
+def _force_clear_slim(worker: "_Worker", robot_id: int, after: str) -> tuple[bool, str]:
+    """slim 로봇 강제 종료 — **그 자리에 세운다** (2026-12-07 결정).
+
+    AutoXing 때처럼 관제가 감속·이동 취소·속도 복구를 할 필요가 없다 — `stop` 한 명령.
+    렉을 든 채면 후속 처리가 사람 확인을 기다리고([렉 내리기] = slim_release_rack),
+    렉이 없으면 after 대로 충전소/예약으로 보낸다(_slim_force_followup_body).
+    """
+    if after != "hold" and worker.robot_ip:
+        with _followup_lock:
+            _followup_robots.add(robot_id)
+    worker.abort_flag = True
+    worker.end_flag = True
+    worker.no_takeover = True
+    jack_service.stop_robot_job(worker.robot_ip)      # 기다리던 명령이 취소되며 워커가 빠진다
+    slim_delivery.stop_now(worker.robot_ip)
+    worker.next_event.set()
+    worker.confirm_event.set()
+    _start_force_followup(robot_id, worker.robot_ip, after, old_worker=worker)
+    return True, "ok"
+
+
+def _slim_force_followup_body(robot_id: int, robot_ip: str, after: str, label: str,
+                              old_worker: Optional["_Worker"] = None) -> None:
+    """slim 강제 종료 뒤 처리. 렉을 들고 있으면 **움직이지 않는다.**"""
+    if old_worker is not None and old_worker.thread is not None:
+        old_worker.thread.join(timeout=FOLLOWUP_WORKER_WAIT_SEC)
+    # 워커를 끊으려고 세운 중지 플래그를 걷는다 — 남기면 아래 charge 가 즉시 취소된다
+    jack_service.clear_stop_flag(robot_ip)
+    jack_service.resume_robot_job(robot_ip)
+
+    # 2026-12-07 — 결과가 정해질 때마다 **실제 동작 그대로** 안내를 덮어쓴다(_push_slim_followup_notice).
+    #   AutoXing 문구("대차를 내리고 …")는 slim 에 맞지 않는다 — slim 은 그 자리에 선다.
+    st = _sd.get_state(robot_ip)
+    if st is None:
+        jack_service.update_job_status(robot_ip, status="error",
+                                       message=f"{label} — 로봇에 닿지 않아 후속 처리를 못 했습니다")
+        _push_slim_followup_notice(robot_id, after, [
+            "로봇 연결 끊김 — 정지 명령이 닿았는지 확인하지 못했습니다(명령은 계속 수행 중일 수 있음).",
+            "현장에서 로봇을 확인해 주세요.",
+        ])
+        return
+    if st.get("carrying") or st.get("lift") not in ("bottom", None):
+        jack_service.update_job_status(
+            robot_ip, status="error",
+            message=f"{label} — 렉을 든 채 정지했습니다. 현장 확인 후 [렉 내리기]")
+        logger.warning(f"[dispatch] {label} — slim robot={robot_id} 렉을 든 채 정지, 사람 확인 대기")
+        _push_slim_followup_notice(robot_id, after, [
+            "렉을 든 채 로봇을 그 자리에 세웠습니다.",
+            "현장을 확인한 뒤 콘솔의 [렉 내리기]를 눌러 주세요.",
+        ])
+        return
+
+    if after == "reserve" and _all_waiting_reservation_pois():
+        # 후속 표시가 걷힌 뒤 예약 처리가 이 로봇을 고르게 한다
+        _push_slim_followup_notice(robot_id, after, [
+            "로봇을 그 자리에 세웠습니다(렉 없음).",
+            "대기 중인 호출을 이어서 처리합니다.",
+        ])
+        threading.Timer(1.0, try_fulfill_reservations).start()
+        return
+    robot = _load_robot(robot_id)
+    charging = _load_charging_poi(robot) if robot else None
+    if not charging:
+        logger.warning(f"[dispatch] {label} — 충전소 미지정 robot={robot_id}, 그 자리 대기")
+        _push_slim_followup_notice(robot_id, after, [
+            "로봇을 그 자리에 세웠습니다(렉 없음).",
+            "충전소가 지정되지 않아 그 자리에서 대기합니다.",
+        ])
+        return
+    try:
+        _push_followup_notice(robot_id, after, charging, had_rack=False)   # slim 문구로 갈린다
+    except Exception:
+        logger.exception("[dispatch] %s — 안내 실패(무시)", label)
+    try:
+        slim_delivery.charge_to(robot_ip, int(robot.area_id) if robot.area_id else None, charging,
+                                f"{label} — 충전소 복귀",
+                                should_stop=lambda: robot_id in _followup_cancel)
+    except Exception as e:
+        logger.warning(f"[dispatch] {label} — 충전소 복귀 실패: {e}")
+
+
+def slim_release_rack(robot_id: int) -> tuple[bool, str]:
+    """[렉 내리기] — 렉을 든 채 멈춘 slim 로봇을 사람이 확인한 뒤 그 자리에서 내린다."""
+    robot = _load_robot(robot_id)
+    if not robot or not robot.ip_address:
+        return False, "로봇 없음"
+    if not slim_robots.is_slim_ip(robot.ip_address):
+        return False, "slim 로봇이 아님"
+    if has_active_worker(robot_id) or is_followup_running(robot_id):
+        return False, "작업 중 — 먼저 강제 종료"
+    st = _sd.get_state(robot.ip_address)
+    if st is None:
+        return False, "로봇에 닿지 않음"
+    if not st.get("carrying") and st.get("lift") in ("bottom", None):
+        return False, "렉을 들고 있지 않습니다 — 내릴 것이 없음"
+    with _followup_lock:
+        _followup_robots.add(robot_id)
+    try:
+        slim_delivery.release_rack(robot.ip_address)
+        return True, "ok"
+    except _sd.SlimError as e:
+        return False, f"[{e.code}] {e.message}"
+    finally:
+        with _followup_lock:
+            _followup_robots.discard(robot_id)
 
 
 def _start_force_followup(robot_id: int, robot_ip: Optional[str], after: str,
@@ -2334,7 +2483,10 @@ def _force_followup(robot_id: int, robot_ip: str, after: str,
         _followup_cancel.discard(robot_id)
         _followup_to_charger.discard(robot_id)
     try:
-        _force_followup_body(robot_id, robot_ip, after, label, old_worker)
+        if slim_robots.is_slim_ip(robot_ip):
+            _slim_force_followup_body(robot_id, robot_ip, after, label, old_worker)
+        else:
+            _force_followup_body(robot_id, robot_ip, after, label, old_worker)
     finally:
         with _followup_lock:
             was_cancelled = robot_id in _followup_cancel
@@ -2635,6 +2787,11 @@ def _push_followup_notice(robot_id: int, after: str, dest: Optional[dict],
     where = ((_poi_label(dest["name"]) or dest["name"]) if dest else "충전소")
     head = "현재 작업을 중지했습니다" if after == "reserve" else "작업을 전부 중지했습니다"
     move = f"{where}{_josa_ro(where)} 이동합니다."
+    if robot and slim_robots.is_slim_ip(robot.ip_address):
+        # 2026-12-07 — slim 은 렉을 그 자리에 내려놓지 않는다(그 자리 정지). 렉을 든 채면
+        #   여기까지 오지 않고 [렉 내리기] 안내로 끝난다(_slim_force_followup_body).
+        _push_slim_followup_notice(robot_id, after, ["로봇을 그 자리에 세웠습니다(렉 없음).", move])
+        return
     msg = "\n".join(
         [f"⚠ [{name}] {head}."]
         + ([f"대차를 내리고 {move}", "내려놓은 대차를 치워 주세요."]
@@ -2643,6 +2800,26 @@ def _push_followup_notice(robot_id: int, after: str, dest: Optional[dict],
             else notice_service.KIND_JOB_FORCE_CLEAR_ALL)
     notice_service.push(kind, msg, targets=force_clear_notice_targets(),
                         ack_required=True, key=f"force_clear_r{robot_id}")
+
+
+def _push_slim_followup_notice(robot_id: int, after: str, lines: list[str]) -> None:
+    """slim 로봇 강제 종료 안내 — 라우터가 먼저 띄운 문구를 **같은 key** 로 덮어쓴다 (2026-12-07).
+
+    slim 강제 종료 = 그 자리 정지(_force_clear_slim). 렉을 들고 있으면 사람이 [렉 내리기],
+    아니면 after 대로 충전소/대기 호출. `lines` 는 실제로 정해진 결과다.
+    알림 실패는 삼킨다 — 후속 처리(로봇 동작)를 막으면 안 된다.
+    """
+    try:
+        robot = _load_robot(robot_id)
+        name = (robot.name if robot else None) or f"robot {robot_id}"
+        head = "현재 작업을 중지했습니다" if after == "reserve" else "작업을 전부 중지했습니다"
+        kind = (notice_service.KIND_JOB_FORCE_CLEAR if after == "reserve"
+                else notice_service.KIND_JOB_FORCE_CLEAR_ALL)
+        notice_service.push(kind, "\n".join([f"⚠ [{name}] {head}."] + list(lines)),
+                            targets=force_clear_notice_targets(),
+                            ack_required=True, key=f"force_clear_r{robot_id}")
+    except Exception:
+        logger.exception("[dispatch] slim 강제 종료 안내 실패(무시) robot=%s", robot_id)
 
 
 # ── 전역 강제 종료 (LGIT 요청 3번) ────────────────────────────
@@ -2925,6 +3102,20 @@ def recover_on_startup() -> None:
         robot = _load_robot(session.robot_id)
         if not robot or not robot.ip_address:
             _set_db_status(session.id, "failed", error="복구 시 로봇 정보 없음")
+            continue
+
+        # slim 로봇은 건너뛰고 세션만 정리한다.
+        #   아래 복구는 전부 AutoXing 경로다 — cancel_current_move(/chassis/moves) · is_rack_loaded(잭) ·
+        #   _read_tracked_pose(WS 토픽) · 인터랙티브 _worker_loop 재기동. slim 에 보내면 안 된다.
+        #   ※ '/rcs/state.cmd 로 이어받는 복구는 미구현' — slim 은 서버가 죽어도 받은 명령을 계속 수행할 수
+        #     있다(docs/13). 지금은 세션을 failed 로 끝내고 로봇은 건드리지 않는다. 렉을 든 채면
+        #     사람이 현장을 확인하고 [렉 내리기](slim_release_rack)를 쓴다.
+        if slim_robots.is_slim_model(robot.model):
+            _clear_waypoints(session.id)
+            _set_db_status(session.id, "failed",
+                           error="서버 재시작 — slim 세션 복구 미구현(/rcs/state.cmd 이어받기 없음), 세션만 정리")
+            logger.warning(f"[dispatch] 재시작 복구 — slim robot={session.robot_id} session={session.id} "
+                           f"({session.status}) → 세션만 정리, 로봇 명령 없음")
             continue
 
         if session.status == "returning":
@@ -3659,6 +3850,8 @@ def _pickup_at_poi(worker: _Worker, poi: dict) -> bool:
     align 은 jack_service.align_with_retry 가 최대 4회(재로컬화·후진·측면우회)까지
     시도한다. 그걸 다 쓰고도 실패하면 **랙이 없는 것으로 간주**한다.
     """
+    if slim_robots.is_slim_ip(worker.robot_ip):
+        return slim_delivery.pickup(worker, poi)      # rack_enter → lift up (로봇이 스스로)
     # 랙에서 멀리 떨어져 있으면 align 이 스스로 통로를 못 찾는다 — 경유지로 먼저 접근.
     _approach_before_align(worker, poi)
 
@@ -3716,6 +3909,8 @@ def _move_to_jack_point(worker: _Worker, poi: dict) -> bool:
 
     진입점이 없으면 **기존 동작 그대로** — 경유지 경로로 J 좌표까지 직행.
     """
+    if slim_robots.is_slim_ip(worker.robot_ip):
+        return slim_delivery.move_to_j(worker, poi)   # goto(J)
     entry = _find_entry_poi(worker.area_id, poi["name"])
     if not entry:
         return _move_to_poi(worker, poi)
@@ -3747,6 +3942,8 @@ def _dropoff_at_poi(worker: _Worker, poi: dict) -> None:
     이탈하지 않으면 로봇이 랙 아래에 남아 다음 이동이 막힌다.
     실패해도 다음 단계로 진행한다(이동 자체가 이탈을 겸하는 경우가 있음).
     """
+    if slim_robots.is_slim_ip(worker.robot_ip):
+        return slim_delivery.dropoff(worker, poi)     # lift down → rack_exit (실패하면 멈춤)
     _jack_down_step(worker, label=f"잭 다운 — {poi['name']} 하차")
 
     # ★ 2026-09-29 — 내림 완료를 확인하지 못했으면 **이탈하지 않고 멈춘다.**
@@ -3812,6 +4009,9 @@ def _park_at_charger(worker: _Worker) -> bool:
     if not charging:
         logger.warning(f"[delivery] 충전소 POI 없음 — robot={worker.robot_id}")
         return False
+    if slim_robots.is_slim_ip(worker.robot_ip):
+        # charge(충전소) 한 명령 — 접근·후진 도킹·충전 확인은 로봇이 한다
+        return slim_delivery.park(worker, charging, _take_next_reservation_if_continuable)
 
     cx, cy, cori = charging["x"], charging["y"], charging["ori"]
     # 진입점(`C1-1`)은 **충전소 POI 와 같은 맵**에서 찾는다.
@@ -4125,13 +4325,19 @@ def _log_rack_missing(worker: _Worker, r_name: str, j_name: str) -> None:
 
 _goto: dict[int, dict] = {}
 _goto_lock = threading.Lock()
+_goto_last: dict[int, dict] = {}      # 끝난 단일 이동 결과 (slim — 화면이 결과를 잠깐 보여 준다)
+GOTO_LAST_KEEP_SEC = 60
 
 
 def goto_status(robot_id: int) -> dict:
     with _goto_lock:
         st = _goto.get(robot_id)
         if not st:
-            return {"running": False, "robot_id": robot_id}
+            out = {"running": False, "robot_id": robot_id}
+            last = _goto_last.get(robot_id)
+            if last and time.time() - last["t"] < GOTO_LAST_KEEP_SEC:
+                out["last"] = dict(last)
+            return out
         return {
             "running": True,
             "robot_id": robot_id,
@@ -4141,6 +4347,7 @@ def goto_status(robot_id: int) -> dict:
             "phase": st.get("phase"),
             "elapsed_sec": int(time.time() - st["started"]),
             "waypoints": st.get("waypoints"),
+            "via": st.get("via"),                 # slim — 지날 경유지 이름
         }
 
 
@@ -4150,6 +4357,10 @@ def goto_stop(robot_id: int) -> tuple[bool, str]:
         st = _goto.get(robot_id)
     if not st:
         return False, "진행 중인 단일 이동이 없습니다"
+    if st.get("slim"):
+        with _goto_lock:
+            st["stop"] = True             # _slim_goto_worker 가 보고 로봇에 cancel 을 보낸다
+        return True, "ok"
     try:
         jack_service.stop_robot_job(st["ip"])
     except Exception as e:
@@ -4168,10 +4379,16 @@ def goto_poi(robot_id: int, poi_id: int, mode: str = "route") -> tuple[bool, str
         return False, "로봇 정보 없음 또는 IP 미설정"
     if not robot.is_active:
         return False, "비활성 로봇"
-
     poi = _load_poi(poi_id)
     if not poi:
         return False, "POI 조회 실패"
+    # slim — 로봇 goto 명령(경유지 이름 목록 via, docs/13 §3). AutoXing 은 아래 _goto_worker
+    is_slim = slim_robots.is_slim_model(robot.model)
+    if is_slim:
+        if not _sd.is_online(robot.ip_address):
+            return False, "로봇 연결이 끊겨 있습니다"
+        if slim_delivery.held(robot.ip_address):
+            return False, "렉을 든 채입니다 — 렉을 내린 뒤 이동하세요"
 
     cancel_followup(robot_id, "단일 이동")     # 후속 동작이 돌면 사용자가 이긴다
     # 배차가 돌고 있으면 건드리지 않는다
@@ -4185,9 +4402,16 @@ def goto_poi(robot_id: int, poi_id: int, mode: str = "route") -> tuple[bool, str
         _goto[robot_id] = {
             "ip": robot.ip_address, "poi_name": poi["name"], "mode": mode,
             "move_type": "-", "phase": "준비", "started": time.time(),
-            "waypoints": None,
+            "waypoints": None, "slim": is_slim, "stop": False,
         }
+        _goto_last.pop(robot_id, None)
 
+    area_id = int(robot.area_id) if robot.area_id else None
+    if is_slim:
+        t = safe_thread(target=_slim_goto_worker, args=(robot_id, robot.ip_address, area_id, poi, mode),
+                        name=f"goto-slim-{robot_id}")
+        t.start()
+        return True, "ok"
     t = safe_thread(target=_goto_worker, args=(robot_id, robot.ip_address, poi, mode),
                     name=f"goto-{robot_id}")
     t.start()
@@ -4251,6 +4475,52 @@ def _goto_worker(robot_id: int, ip: str, poi: dict, mode: str) -> None:
         jack_service.clear_job_status(ip)
         with _goto_lock:
             _goto.pop(robot_id, None)
+
+
+def _slim_goto_worker(robot_id: int, ip: str, area_id: Optional[int], poi: dict, mode: str) -> None:
+    """slim 단일 이동 — goto 명령 하나. route = 관제가 고른 경유지(via), direct = via 없이.
+
+    로봇은 경유지를 서지 않고 지나고, 막히면 회피 없이 서서 기다린다(로봇 rcs_zone·nav_to_pose_hold, 2026-12-07).
+    [정지] 는 이 명령만 취소한다(goto_stop → stop 표시 → wait_cmd 가 cancel).
+    """
+    def setst(**kw):
+        with _goto_lock:
+            if robot_id in _goto:
+                _goto[robot_id].update(kw)
+
+    def stopped() -> bool:
+        with _goto_lock:
+            return bool((_goto.get(robot_id) or {}).get("stop"))
+
+    ok, msg = False, ""
+    try:
+        from app.services import slim_poi_sync
+        slim_poi_sync.ensure(ip)
+        via: list[str] = []
+        if mode != "direct":
+            via = slim_delivery.via_to(ip, area_id, poi["x"], poi["y"])
+        setst(move_type="goto", waypoints=len(via), via=via,
+              phase=("경유지 %d개를 지나 이동 중" % len(via)) if via else "직행 이동 중")
+        logger.info("[goto-slim] robot=%s → %s via=%s", robot_id, poi["name"], via)
+
+        def on(st: dict) -> None:
+            ph = st.get("phase") or ""
+            setst(phase=slim_delivery.PHASE_TEXT.get(ph, ph))
+        _sd.run_cmd(ip, "goto", {"to": poi["name"], "via": via}, timeout=1800,
+                    on_progress=on, should_stop=stopped)
+        ok, msg = True, "도착"
+    except waypoint_route.RouteUnavailable as e:
+        msg = f"경유지 경로를 만들지 못함 — {e}"
+    except _sd.SlimError as e:
+        msg = "정지함" if e.code == "canceled" else f"[{e.code}] {e.message or ''}".strip()
+    except Exception as e:                          # noqa: BLE001
+        logger.exception("[goto-slim] robot=%s 예외", robot_id)
+        msg = f"오류 — {e}"
+    finally:
+        logger.info("[goto-slim] robot=%s → %s 끝: %s", robot_id, poi["name"], msg)
+        with _goto_lock:
+            _goto.pop(robot_id, None)
+            _goto_last[robot_id] = {"poi_name": poi["name"], "ok": ok, "message": msg, "t": time.time()}
 
 
 def all_pois_for_robot(robot_id: int) -> list[dict]:

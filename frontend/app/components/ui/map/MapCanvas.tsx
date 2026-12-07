@@ -89,9 +89,10 @@ export function MapCanvas({
       for (let i = 0; i < d.length; i += 4) {
         const r = d[i], g = d[i + 1], b = d[i + 2];
         // Gray pixels: R≈G≈B and in mid-gray range (100~180)
+        //   + slim(ROS map_server) 미탐색 = 205 (AutoXing 은 136) — 2026-12-07
         const avg = (r + g + b) / 3;
         const spread = Math.max(Math.abs(r - avg), Math.abs(g - avg), Math.abs(b - avg));
-        if (spread < 15 && avg > 100 && avg < 180) {
+        if (spread < 15 && ((avg > 100 && avg < 180) || Math.abs(avg - 205) <= 2)) {
           d[i + 3] = 0; // make transparent
         }
       }

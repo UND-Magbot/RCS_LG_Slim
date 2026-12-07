@@ -31,6 +31,7 @@ _db/
 
 # 맵핑 산출물 (로봇에서 받은 로컬 파일. DB엔 경로만 저장됨)
 BackEnd/static/maps/
+BackEnd/data/slim_maps/
 
 # 자동 사이클 실행 로그 / 정지 시 스냅샷 (실행할 때마다 쌓임)
 _logs/

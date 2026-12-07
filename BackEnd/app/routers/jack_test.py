@@ -25,6 +25,17 @@ logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api/jack-test", tags=["Jack 테스트"])
 
 
+def _reject_if_slim(robot_ip: str, what: str) -> None:
+    """slim 로봇이면 400 — 이 라우터 전체가 AutoXing 잭·랙 인식(rack.specs·/rack_detection) 시험이다.
+    slim 은 로봇이 스스로 렉에 진입·정렬하고(rack_enter), 렉 규격은 로봇 carts.yaml 이 가진다(docs/13·14)."""
+    from app.services import slim_robots
+    if slim_robots.is_slim_ip(robot_ip):
+        raise HTTPException(
+            status_code=400,
+            detail=f"slim 로봇은 '{what}' 을(를) 지원하지 않습니다 — AutoXing 잭·랙 인식 시험 기능입니다. "
+                   f"slim 은 로봇이 스스로 렉 진입·정렬을 하고 렉 규격은 로봇 carts.yaml 이 가집니다(docs/13)")
+
+
 # ── 작업 상태 관리 (인메모리) ──
 
 _jobs: dict[str, dict] = {}
@@ -71,6 +82,7 @@ def _db_poi_to_world(poi) -> dict:
 @router.post("/start", response_model=JackTestStatus)
 def api_start_jack_test(req: JackTestRequest, db: Session = Depends(get_db)):
     """Jack 테스트 시작"""
+    _reject_if_slim(req.robot_ip, "잭 테스트")
     from app.models.map import RobotMap
     active_map = db.query(RobotMap).filter(RobotMap.is_active == True).order_by(RobotMap.id.desc()).first()
     if not active_map:
@@ -166,6 +178,7 @@ def api_get_rack_specs(robot_ip: str):
 
 @router.patch("/rack-specs/{robot_ip}")
 def api_update_rack_specs(robot_ip: str, spec: RackSpec):
+    _reject_if_slim(robot_ip, "랙 규격(rack.specs) 쓰기")
     body = {"rack.specs": [spec.model_dump()]}
     try:
         resp = robot_patch(robot_ip, "/system/settings/user", body)
@@ -192,6 +205,7 @@ def api_rack_detect_start(robot_ip: str, duration_sec: int = 60):
 
     호출 후 로봇을 랙 아래로 천천히 이동시키면 측정값이 쌓인다.
     """
+    _reject_if_slim(robot_ip, "랙 크기 감지")
     try:
         return rack_detect_service.start(robot_ip, duration_sec=duration_sec)
     except RuntimeError as e:
@@ -211,4 +225,5 @@ def api_rack_detect_stop(robot_ip: str):
     반환된 width/depth 를 실측치와 대조한 뒤 rack.specs 에 등록할 것.
     (제조사 안내: 수동 실측이 더 정확하므로 자동 감지는 보조 수단)
     """
+    _reject_if_slim(robot_ip, "랙 크기 감지")
     return rack_detect_service.stop(robot_ip)

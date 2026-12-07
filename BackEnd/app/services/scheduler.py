@@ -190,6 +190,13 @@ def _return_to_charger(robot_ip: str, wp_list: list[dict]):
     사전 접근 POI 규약: 충전소 이름이 "C1" 이면 같은 맵의 "C1-1" POI 가
     있을 경우 그 위치로 먼저 standard 이동 후 charge 도킹.
     """
+    # slim 로봇은 건너뜀 — 아래는 AutoXing create_move(standard/charge) 경로다.
+    # slim 의 충전 복귀는 로봇이 스스로 후진 도킹하는 `charge` 명령(slim_driver)으로 해야 한다(docs/13).
+    # 이 함수는 강제 종료 후속·강제 복귀·스케줄 종료의 공통 경로라 여기서 한 번 더 막는다.
+    from app.services import slim_robots
+    if slim_robots.is_slim_ip(robot_ip):
+        logger.warning(f"[scheduler] {robot_ip} slim 로봇 — AutoXing 충전소 복귀 생략")
+        return
     # 1) 로봇에 지정된 charging_id 우선 사용
     charger = None
     area_id = None      # 경유지(W1, W2…) 조회에 필요한 맵 번호
@@ -403,6 +410,16 @@ def execute_scheduled_task(task_id: int):
             logger.error(f"[scheduler] Robot not found for route {route.id}")
             from app.crud.activity_log import log_activity
             log_activity("robot", "task_error", f"스케줄 '{task.name}' 실행 실패: 로봇을 찾을 수 없습니다", source="scheduler")
+            return
+
+        # slim 로봇은 건너뜀 — 스케줄 작업(run_route_job)은 AutoXing 이동·잭 경로다.
+        # slim 은 배송(R→J) 호출만 지원한다(docs/13)
+        from app.services import slim_robots
+        if slim_robots.is_slim_model(robot.model):
+            logger.warning(f"[scheduler] task {task_id}: slim 로봇({robot.name}) — 스케줄 작업 미지원, 건너뜀")
+            from app.crud.activity_log import log_activity
+            log_activity("robot", "task_error", f"스케줄 '{task.name}' 실행 건너뜀: slim 로봇은 스케줄 작업 미지원", source="scheduler")
+            db.close()
             return
 
         if not _try_mark_running(robot.id):

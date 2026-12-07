@@ -331,7 +331,11 @@ def _supervisor_loop() -> None:
                     Robot.is_active == True,           # noqa: E712
                     Robot.ip_address != None,          # noqa: E711
                 ).all()
-                roster = {r.ip_address: (r.serial_number or r.name or "") for r in robots}
+                # slim 로봇은 건너뜀 — 9000 음성 채널은 AutoXing 전용이다.
+                # slim 은 9000 포트가 없다(관제→로봇은 8090 /rcs/* 만 — docs/13)
+                from app.services import slim_robots
+                roster = {r.ip_address: (r.serial_number or r.name or "") for r in robots
+                          if not slim_robots.is_slim_model(r.model)}
             finally:
                 db.close()
 

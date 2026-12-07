@@ -39,6 +39,22 @@ router = APIRouter(prefix="/api/robots", tags=["로봇 관리"])
 DEFAULT_SECRET = "19a11878aaab420fba94577ce3620dce"
 
 
+# ── slim 로봇 거절 (전환 기간 — CLAUDE.md §3) ──
+# 아래 원격제어 API 는 AutoXing 전용(8090 /chassis·/robot-params·/jack·WS 토픽, 9000 음성)이다.
+# slim 로봇은 같은 8090 포트에 /rcs/* 만 가진다(docs/13) — 보내 봐야 404 이거나, 엉뚱하게 받아들여질 수 있다.
+# 그래서 slim 이면 로봇에 아무것도 보내지 않고 400 으로 거절한다.
+_SLIM_WHY = "slim 로봇은 관제→로봇 통신이 /rcs/* 뿐이라 이 AutoXing 기능을 쓸 수 없습니다(docs/13)"
+
+
+def _reject_if_slim(robot_ip: str, what: str, hint: str = "") -> None:
+    from app.services import slim_robots
+    if slim_robots.is_slim_ip(robot_ip):
+        msg = f"slim 로봇은 '{what}' 을(를) 지원하지 않습니다 — {_SLIM_WHY}"
+        if hint:
+            msg += f". {hint}"
+        raise HTTPException(status_code=400, detail=msg)
+
+
 def _get_robot_list(db: Session) -> list[dict]:
     """DB에서 활성 로봇 IP 목록 → fetch_all_robots_live용 리스트"""
     robots = db.query(Robot).filter(Robot.is_active == True, Robot.ip_address != None).all()
@@ -265,15 +281,71 @@ def api_sync_live_robots(db: Session = Depends(get_db)):
     }
 
 
+def _register_slim(db: Session, ip: str, dev: dict, sn: str | None) -> dict:
+    """slim 로봇 등록 — 이름·모델은 로봇 `/device/info`, SN 은 화면 입력(없으면 slim-<이름>)."""
+    from app.services import slim_robots
+
+    name = (dev.get("name") or "").strip() or "slim"
+    model = dev.get("model") or "slim"
+    serial = (sn or "").strip() or f"slim-{name}"
+
+    if db.query(Robot).filter(Robot.serial_number == serial, Robot.is_active == True).first():
+        raise HTTPException(status_code=409,
+                            detail=f"이미 등록된 SN 입니다 ({serial}) — 등록 창에서 SN 을 다르게 적어 주세요")
+
+    revived = db.query(Robot).filter(Robot.serial_number == serial, Robot.is_active == False).first()
+    if revived:
+        revived.is_active = True
+        revived.ip_address = ip
+        revived.name = name
+        revived.model = model
+        robot = revived
+        action = "재등록 (삭제됐던 SN 되살림)"
+    else:
+        robot = Robot(name=name, serial_number=serial, model=model, ip_address=ip)
+        db.add(robot)
+        action = "등록"
+    db.commit()
+    db.refresh(robot)
+    slim_robots.forget(ip)
+
+    log_activity("robot", "robot_create",
+                 f"slim 로봇 {action}: {robot.name} (SN: {serial}, IP: {ip}, 모델: {model})",
+                 robot_id=robot.id, source="api_register_by_ip")
+    return {
+        "id": robot.id,
+        "name": robot.name,
+        "serial_number": serial,
+        "model": model,
+        "ip_address": ip,
+        "message": (f"slim 로봇 {action} 완료: {robot.name} (SN {serial}) — "
+                    f"맵 편집기 [POI 동기화]로 구역을 잇고, [정보]에서 충전소·대기장소를 지정하세요"),
+    }
+
+
 @router.post("/register-by-ip", status_code=201)
-def api_register_by_ip(ip: str = Query(...), db: Session = Depends(get_db)):
-    """IP 입력으로 로봇 자동 등록 — 로봇 API에서 SN/이름/모델을 가져와 DB에 저장"""
+def api_register_by_ip(ip: str = Query(...), sn: str | None = Query(None, max_length=100),
+                       db: Session = Depends(get_db)):
+    """IP 입력으로 로봇 자동 등록 — 로봇 API에서 SN/이름/모델을 가져와 DB에 저장
+
+    slim 로봇(docs/13 §1-1)은 먼저 `GET /device/info` 로 가린다. slim 은 SN 이 없어서
+    화면에서 받은 `sn` 을 쓰고, 비어 있으면 `slim-<로봇 이름>` 으로 만든다.
+    """
     from app.robot_api.robot_live_service import fetch_robot_live
 
+    ip = ip.strip()
     # 이미 등록된 IP인지 확인
     existing = db.query(Robot).filter(Robot.ip_address == ip, Robot.is_active == True).first()
     if existing:
         raise HTTPException(status_code=409, detail=f"이미 등록된 로봇입니다 (IP: {ip}, 이름: {existing.name})")
+
+    from app.robot_api import slim_driver as _sd
+    try:
+        dev = _sd.device_info(ip)
+    except _sd.SlimError:          # 닿지 않거나 응답이 다르면 아래 AutoXing 경로가 판단한다
+        dev = None
+    if dev is not None:
+        return _register_slim(db, ip, dev, sn)
 
     # 로봇에서 정보 가져오기
     live = fetch_robot_live(ip, DEFAULT_SECRET)
@@ -507,6 +579,8 @@ def api_switch_floor(robot_id: int, body: dict, db: Session = Depends(get_db)):
     robot = db.query(Robot).filter(Robot.id == robot_id).first()
     if not robot or not robot.ip_address:
         raise HTTPException(404, "로봇을 찾을 수 없습니다")
+    # slim 거절 — /chassis/current-map·start_global_positioning 은 AutoXing API
+    _reject_if_slim(robot.ip_address, "층 전환(맵 선택·위치 추정)")
 
     # 작업 중이면 거부
     if get_job_status(robot.ip_address):
@@ -641,6 +715,12 @@ def api_update_robot_status(
 def api_cancel_robot_move(robot_ip: str):
     """로봇의 현재 이동 취소"""
     import requests as http_req
+    # slim — 정지는 막지 않는다. AutoXing 취소 대신 slim 정지 명령(slim_driver 경유)을 보낸다
+    from app.services import slim_robots
+    if slim_robots.is_slim_ip(robot_ip):
+        from app.services import slim_delivery
+        slim_delivery.stop_now(robot_ip)
+        return {"message": "정지 명령 전송(slim)", "status": 200}
     try:
         r = http_req.patch(
             f"http://{robot_ip}:8090/chassis/moves/current",
@@ -690,6 +770,34 @@ def _mark_manual_move(robot_ip: str, begin: bool, what: str) -> None:
         pass
 
 
+def _slim_dock(robot_ip: str, robot, charger) -> dict:
+    """slim 충전소 복귀 — 백그라운드로 `charge` 명령(via 는 관제가 고름). 응답은 바로 돌려준다.
+
+    렉을 든 채면 거절(로봇도 bad_state 로 거절한다 — 먼저 [렉 내리기]). 정지는 [정지](cancel-move → slim stop).
+    """
+    from app.robot_api import slim_driver as _sd
+    from app.services import slim_delivery
+    if not _sd.is_online(robot_ip):
+        raise HTTPException(status_code=409, detail="로봇 연결이 끊겨 있습니다")
+    if slim_delivery.held(robot_ip):
+        raise HTTPException(status_code=409, detail="렉을 든 채입니다 — 로봇 목록의 [렉 내리기] 뒤에 복귀하세요")
+    area_id = int(robot.area_id) if (robot and robot.area_id) else None
+    target = {"name": charger.name, "x": float(charger.world_x), "y": float(charger.world_y)}
+
+    def run():
+        _mark_manual_move(robot_ip, True, "충전소 복귀")
+        try:
+            slim_delivery.charge_to(robot_ip, area_id, target, "충전소 복귀(수동)")
+            logger.info("[remote-dock] slim %s → %s 도킹 완료", robot_ip, target["name"])
+        except Exception as e:                       # noqa: BLE001 — 실패는 로그로(화면은 로봇 상태 줄이 보여 줌)
+            logger.warning("[remote-dock] slim %s → %s 실패: %s", robot_ip, target["name"], e)
+        finally:
+            _mark_manual_move(robot_ip, False, "충전소 복귀")
+    import threading
+    threading.Thread(target=run, daemon=True, name=f"slim-dock-{robot_ip}").start()
+    return {"message": f"충전소 복귀 시작(slim) — {charger.name}", "status": 200}
+
+
 def _cancel_followup_for(robot_ip: str, why: str) -> None:
     """이 IP 의 로봇에 돌고 있는 강제 종료 후속 동작을 중단시킨다.
 
@@ -731,6 +839,7 @@ def _cancel_followup_for(robot_ip: str, why: str) -> None:
 def api_set_control_mode(robot_ip: str, body: dict):
     """로봇 제어 모드 변경 (auto/manual/remote)"""
     import requests as req
+    _reject_if_slim(robot_ip, "제어 모드 변경")
     mode = body.get("mode", "auto")
     try:
         r = req.post(
@@ -779,6 +888,8 @@ def _drop_twist_ws(robot_ip: str):
 def api_send_twist(robot_ip: str, body: dict):
     """WebSocket /twist 명령을 프록시로 전송 (연결 재사용)."""
     import json as _json
+    # slim 거절 — /twist WS 토픽은 AutoXing 전용. slim 원격 조종은 /rcs/* 에 아직 없다
+    _reject_if_slim(robot_ip, "원격 조종(방향 버튼)", "로봇 쪽 조이스틱을 쓰세요")
     lv = body.get("linear_velocity", 0)
     av = body.get("angular_velocity", 0)
     # 원격 방향 버튼 회전도 [회전 속도] 설정을 넘지 않게 깎는다 (2026-11-25, 화면은 0.5 를 보냄)
@@ -827,6 +938,12 @@ def api_close_twist(robot_ip: str):
 def api_cancel_move(robot_ip: str):
     """현재 이동 취소"""
     import requests as req
+    # slim — 정지는 막지 않는다. slim 정지 명령(slim_driver 경유)으로 바꿔 보낸다
+    from app.services import slim_robots
+    if slim_robots.is_slim_ip(robot_ip):
+        from app.services import slim_delivery
+        slim_delivery.stop_now(robot_ip)
+        return {"status": 200, "slim": True}
     try:
         r = req.patch(
             f"http://{robot_ip}:8090/chassis/moves/current",
@@ -897,6 +1014,8 @@ def api_set_speed(robot_ip: str, body: dict, db: Session = Depends(get_db)):
     import logging
     from app.services import speed_settings, jack_service
 
+    # slim 거절 — /robot-params 속도 쓰기는 AutoXing API. slim 속도 상한은 로봇 설정이 가진다
+    _reject_if_slim(robot_ip, "속도 변경", "속도는 로봇 설정에서 바꿉니다")
     empty = body.get("empty_speed", body.get("max_forward_velocity"))
     laden = body.get("laden_speed")
     angular = body.get("angular_speed")
@@ -953,6 +1072,16 @@ def api_voice_test(robot_ip: str, body: dict | None = None, db: Session = Depend
     robot = db.query(Robot).filter(Robot.ip_address == robot_ip, Robot.is_active == True).first()
     if not robot:
         raise HTTPException(404, "등록되지 않은 로봇입니다")
+    from app.services import slim_robots
+    if slim_robots.is_slim_ip(robot_ip):
+        # slim — 음원을 로봇에 올리고(없으면) 한 번 재생 (docs/13 §4-5)
+        from app.robot_api import slim_driver as _sd
+        from app.services import slim_voice
+        try:
+            name = slim_voice.preview(robot_ip, (body or {}).get("volume"))
+        except _sd.SlimError as e:
+            raise HTTPException(409, f"[{e.code}] {e.message}")
+        return {"ok": True, "code": 0, "sound": name}
 
     cfg = get_voice_settings()
     body = body or {}
@@ -981,6 +1110,15 @@ def api_voice_stop(robot_ip: str, db: Session = Depends(get_db)):
     robot = db.query(Robot).filter(Robot.ip_address == robot_ip, Robot.is_active == True).first()
     if not robot:
         raise HTTPException(404, "등록되지 않은 로봇입니다")
+    from app.services import slim_robots
+    if slim_robots.is_slim_ip(robot_ip):
+        from app.robot_api import slim_driver as _sd
+        from app.services import slim_voice
+        try:
+            slim_voice.stop(robot_ip)
+        except _sd.SlimError as e:
+            raise HTTPException(409, f"[{e.code}] {e.message}")
+        return {"ok": True, "code": 0}
     code = robot_voice.stop_play(robot_ip, robot.serial_number or "", int(get_voice_settings()["mode"]))
     return {"ok": code == 0, "code": code}
 
@@ -993,6 +1131,14 @@ def api_stop_all(robot_ip: str):
     _cancel_followup_for(robot_ip, "모든 작업 정지")
     from app.services.jack_service import stop_robot_job
     stop_robot_job(robot_ip)
+    # slim — 정지는 막지 않는다. 중지 플래그(배송 워커가 읽음) + slim 정지 명령만 보낸다.
+    #   AutoXing 이동 취소·잭 다운은 보내지 않는다. 렉을 든 채 멈춘 slim 은 사람이 확인한 뒤
+    #   [렉 내리기]로 내린다(2026-12-07 결정 — slim_delivery.release_rack)
+    from app.services import slim_robots
+    if slim_robots.is_slim_ip(robot_ip):
+        from app.services import slim_delivery
+        slim_delivery.stop_now(robot_ip)
+        return {"ok": True, "message": "모든 작업이 정지되었습니다 (slim — 리프트는 그대로)"}
     # 2) 로봇 이동 취소
     try:
         req.patch(
@@ -1030,6 +1176,8 @@ def api_pause_robot(robot_ip: str):
     """일시정지 — 현재 이동 즉시 cancel + paused 플래그 set.
     재개될 때까지 작업 thread 가 대기."""
     from app.services.jack_service import pause_robot_job
+    # slim 거절 — 일시정지는 AutoXing 이동 취소 + safe_move 재시도 구조다. slim 배송 워커는 쓰지 않는다
+    _reject_if_slim(robot_ip, "일시정지", "멈추려면 [정지]를 쓰세요")
     pause_robot_job(robot_ip)
     return {"ok": True, "message": "일시정지"}
 
@@ -1054,6 +1202,8 @@ def api_is_paused(robot_ip: str):
 
 @router.post("/remote/force-return/{robot_ip}")
 def api_force_return(robot_ip: str, db: Session = Depends(get_db)):
+    # slim 거절 — force_return_and_dock 은 AutoXing 잭·이동·도킹 경로. 후속 동작을 끊기 전에 거절한다
+    _reject_if_slim(robot_ip, "강제 복귀(잭 업→랙 보관→도킹)", "배차 콘솔의 강제 종료를 쓰세요")
     _cancel_followup_for(robot_ip, "강제 복귀")
     """강제 종료 — 현재 위치에서 잭 업 → 랙 위치 복귀 → 충전소 도킹.
     별도 thread 로 전체 절차를 수행하며 즉시 응답."""
@@ -1076,6 +1226,8 @@ def api_force_return(robot_ip: str, db: Session = Depends(get_db)):
 def api_relocalize(robot_ip: str):
     """위치 복구 — start_global_positioning + 실패 시 시스템 재시작 옵션"""
     from app.services.jack_service import recover_positioning
+    # slim 거절 — start_global_positioning·restart_service 는 AutoXing API. slim 은 로봇이 위치를 잡는다
+    _reject_if_slim(robot_ip, "위치 복구·시스템 재시작")
     try:
         ok = recover_positioning(robot_ip, max_wait_sec=15)
         if ok:
@@ -1132,6 +1284,8 @@ def api_return_to_standby_now(robot_ip: str):
         JACK_WAIT_SEC,
     )
 
+    # slim 거절 — 잭 업→to_unload_point 이동→잭 다운은 AutoXing 경로
+    _reject_if_slim(robot_ip, "랙 위치 즉시 복귀")
     standby = _get_standby_poi(robot_ip=robot_ip)
     if not standby:
         raise HTTPException(400, "랙 위치 POI가 없습니다")
@@ -1181,6 +1335,8 @@ def api_clear_dispatch(robot_ip: str, db: Session = Depends(get_db)):
 @router.post("/remote/dock/{robot_ip}")
 def api_dock_to_charger(robot_ip: str, db: Session = Depends(get_db)):
     """충전소로 복귀"""
+    # slim — 충전소는 아래와 같은 규칙으로 찾고, 로봇 `charge` 명령(경유지 via + 로봇이 스스로 후진 도킹)을 보낸다.
+    #   AutoXing 의 접근점 standard 이동 + charge 이동은 타지 않는다(_slim_dock, 2026-12-07)
     # ★ 강제 종료 후속 동작이 돌고 있으면 먼저 중단시킨다 (2026-09-23).
     #   안 그러면 둘이 싸워서 이 이동이 곧바로 cancelled 되고,
     #   후속 동작이 이겨 엉뚱한 곳(예약의 R 지점)으로 가버린다.
@@ -1204,6 +1360,9 @@ def api_dock_to_charger(robot_ip: str, db: Session = Depends(get_db)):
         charger = charger_query.first()
     if not charger or charger.world_x is None or charger.world_y is None:
         raise HTTPException(status_code=404, detail="충전소 POI를 찾을 수 없습니다")
+    from app.services import slim_robots
+    if slim_robots.is_slim_ip(robot_ip):
+        return _slim_dock(robot_ip, robot, charger)
     try:
         cx = charger.world_x
         cy = charger.world_y
@@ -1316,6 +1475,8 @@ def api_jack_control(robot_ip: str, action: str):
     """잭 업/다운 제어"""
     if action not in ("jack_up", "jack_down"):
         raise HTTPException(status_code=400, detail="action must be jack_up or jack_down")
+    # slim 거절 — AutoXing 잭 API. slim 리프트는 배송 흐름(lift) 또는 [렉 내리기]로만 움직인다
+    _reject_if_slim(robot_ip, "잭 업/다운(원격제어)")
     # ★ 2026-09-28 — 종전에는 이 경로가 jack_service 를 **우회**해 로봇을 직접 쳤다.
     #   그래서 잭 완료를 기다리지 않고 적재 플래그만 세웠다.
     #   jack_service.jack_up/jack_down 을 쓰면
@@ -1337,6 +1498,7 @@ def api_jack_control(robot_ip: str, action: str):
 def api_shutdown_robot(robot_ip: str):
     """로봇 전원 종료"""
     import requests as req
+    _reject_if_slim(robot_ip, "전원 종료")
     try:
         r = req.post(
             f"http://{robot_ip}:8090/services/baseboard/shutdown",
@@ -1399,6 +1561,8 @@ def api_set_tuning(robot_ip: str, body: dict):
     import requests as req
 
     logger = logging.getLogger(__name__)
+    # slim 거절 — /robot-params 쓰기는 AutoXing API
+    _reject_if_slim(robot_ip, "주행 튜닝 값 변경")
     if not body:
         raise HTTPException(status_code=400, detail="바꿀 항목이 없습니다")
 

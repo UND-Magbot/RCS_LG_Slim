@@ -37,6 +37,8 @@ from app.services import dispatch_service
 # job_points 매핑·진입점("<이름>-1")·로봇 overlay 가 전부 원래 이름에 묶여 있다.
 from app.services.poi_label import label_for as _label, zone_for as _zone, zone_order as _zone_order
 from app.services import notice_service
+from app.services import slim_delivery, slim_robots
+from app.robot_api import slim_driver as _sd
 from app.models.dispatch import DispatchSession as DispatchSessionModel
 from app.models.robot import Robot as RobotModel, RobotStatus
 
@@ -427,13 +429,115 @@ def _poi_state_only(db: Session, poi_id: int) -> str:
     return "empty"
 
 
-def _safety_alerts() -> list[dict]:
-    """전방 장애물로 멈춰 있는 로봇 목록. 조회 실패로 태블릿이 죽으면 안 되므로 삼킨다."""
+def _safety_alerts(db: Optional[Session] = None) -> list[dict]:
+    """전방 장애물로 멈춰 있는 로봇 목록. 조회 실패로 태블릿이 죽으면 안 되므로 삼킨다.
+
+    2026-12-07 — slim 로봇은 관제(safety_zone)가 아니라 **로봇이 판정**한다(docs/13 결정 3).
+      로봇이 주는 `blocked_s` 가 SLIM_BLOCKED_ALERT_SEC 를 넘으면 같은 모양으로 덧붙인다.
+      AutoXing 로봇 항목은 그대로다.
+    """
+    out: list[dict] = []
     try:
         from app.services import safety_zone
-        return safety_zone.active_alerts()
+        out = list(safety_zone.active_alerts())
     except Exception:
-        return []
+        out = []
+    if db is not None:
+        out += _slim_blocked_alerts(db)
+    return out
+
+
+# ── slim 로봇 화면 필드 (4단계, 2026-12-07) ───────────────────
+# docs/13 §2 — 로봇이 `blocked_s`(장애물로 멈춘 지 몇 초째)를 준다. 20초 넘으면 콘솔·태블릿에 알림.
+SLIM_BLOCKED_ALERT_SEC = 20
+# slim_delivery.PHASE_TEXT 에 없는 로봇 mode(명령 밖 상태)의 화면 문구
+_SLIM_MODE_TEXT = {
+    "idle": "대기",
+    "charging": "충전 중",
+    "estop": "비상정지",
+    "error": "오류",
+}
+
+
+def _slim_fields(robot_id: Optional[int], ip: Optional[str]) -> dict:
+    """slim 로봇이면 화면용 필드를 dict 로, 아니면 {} — **AutoXing 로봇 응답은 그대로 둔다.**
+
+    로봇에 요청하지 않는다 — 상태 폴러가 채워 둔 `slim_driver.last_state()` 캐시만 읽는다.
+      slim        True
+      zone        "clear" | "yellow"(서행) | "red"(정지) — 로봇 판정
+      blocked_s   장애물로 멈춘 지 몇 초째(정수) — 막혀 있지 않으면 None
+      alarms      지금 걸려 있는 알람의 message 목록
+      mode        로봇 mode 원문 (idle/moving/rack_enter …)
+      phase_text  진행 중 명령 phase(없으면 mode)의 한글 — slim_delivery.PHASE_TEXT, 없으면 로봇 title
+      unreachable 연속 3회 닿지 않음 — **로봇은 명령을 계속 수행 중일 수 있다**
+      rack_held   작업(워커·후속 처리) 없이 렉을 든 채 서 있음 → 화면에 [렉 내리기]
+    """
+    if not ip:
+        return {}
+    try:
+        if not slim_robots.is_slim_ip(ip):
+            return {}
+    except Exception:
+        return {}
+    try:
+        st = _sd.last_state(ip) or {}
+        cmd = st.get("cmd") or {}
+        mode = st.get("mode")
+        phase = cmd.get("phase") if cmd.get("state") == "running" else None
+        key = phase or mode or ""
+        phase_text = (slim_delivery.PHASE_TEXT.get(key) or _SLIM_MODE_TEXT.get(key)
+                      or st.get("title") or None)
+        alarms = []
+        for a in (st.get("alarms") or []):
+            if isinstance(a, dict):
+                m = a.get("message") or a.get("code")
+                if m:
+                    alarms.append(str(m))
+        blocked_s = st.get("blocked_s") if st.get("blocked") else None
+        try:
+            blocked_s = int(blocked_s) if blocked_s is not None else None
+        except (TypeError, ValueError):
+            blocked_s = None
+        rack_held = False
+        if robot_id is not None and st:
+            rack_held = (not dispatch_service.has_active_worker(robot_id)
+                         and not dispatch_service.is_followup_running(robot_id)
+                         and slim_delivery.held(ip))
+        return {
+            "slim": True,
+            "zone": st.get("zone"),
+            "zone_m": st.get("zone_m"),          # 경유 주행 중 경로 위 앞 장애물까지 [m] (로봇 판정, 없으면 None)
+            "blocked_s": blocked_s,
+            "alarms": alarms,
+            "mode": mode,
+            "phase_text": phase_text,
+            "unreachable": not _sd.is_online(ip),
+            "rack_held": rack_held,
+        }
+    except Exception:
+        # 화면 폴링 경로 — 실패로 화면 전체가 죽으면 안 된다
+        logger.debug("[dispatch] slim 화면 필드 계산 실패 ip=%s", ip, exc_info=True)
+        return {"slim": True}
+
+
+def _slim_blocked_alerts(db: Session) -> list[dict]:
+    """slim 로봇 중 장애물로 SLIM_BLOCKED_ALERT_SEC 넘게 멈춘 로봇 — safety_alerts 와 같은 모양."""
+    out: list[dict] = []
+    try:
+        robots = db.query(Robot).filter(Robot.is_active == True).all()     # noqa: E712
+        ips = [r.ip_address for r in robots if r.ip_address]
+        slim = slim_robots.slim_ip_set(ips) if ips else set()
+        for r in robots:
+            if r.ip_address not in slim or not _sd.is_online(r.ip_address):
+                continue
+            f = _slim_fields(r.id, r.ip_address)
+            sec = f.get("blocked_s")
+            if sec is not None and sec > SLIM_BLOCKED_ALERT_SEC:
+                out.append({"robot_name": r.name or r.ip_address, "seconds": sec,
+                            "distance_m": None, "slim": True})
+    except Exception:
+        logger.debug("[dispatch] slim 장애물 알림 조회 실패", exc_info=True)
+    return out
 
 
 def _estop_pressed(robot_ip: Optional[str]) -> bool:
@@ -564,7 +668,12 @@ def _poi_status(db: Session, poi_id: int) -> DispatchPOIStatusOut:
     # ★ 여기서부터가 '표시 계층' 이다. 위쪽 조회(paired_name 으로 MapPOI 검색,
     #   job_point 매핑 조회)는 전부 **원래 이름** 으로 끝났고, 이제 화면에 내보낼
     #   문자열만 한글로 바꾼다. 순서를 뒤집으면 매핑이 통째로 끊긴다.
+    # slim 로봇이면 `robot_slim` 에 화면 필드를 싣는다(_slim_fields). AutoXing 이면 키 자체가 없다.
+    slim_extra = _slim_fields(robot_id, robot_ip)
+    if slim_extra:
+        slim_extra = {"robot_slim": slim_extra}
     return DispatchPOIStatusOut(
+        **slim_extra,
         poi_id=poi_id,
         poi_name=_label(poi_name),
         state=state,
@@ -588,7 +697,7 @@ def _poi_status(db: Session, poi_id: int) -> DispatchPOIStatusOut:
         paired_poi_name=_label(paired_name),
         paired_state=paired_state,
         rack_occupied_at=rack_at,
-        safety_alerts=_safety_alerts(),
+        safety_alerts=_safety_alerts(db),
         notices=notice_service.list_for(notice_service.poi_target(poi_id)),
     )
 
@@ -963,6 +1072,8 @@ def _console_robot_items(db: Session, sessions: list, poi_name_by_id: dict) -> l
             busy=dispatch_service.is_robot_busy(r.id),
             session_status=sess.status if sess else None,
             current_poi_name=cur_name,
+            # slim 로봇만 slim/zone/blocked_s/alarms/mode/phase_text/unreachable/rack_held 가 붙는다
+            **_slim_fields(r.id, r.ip_address),
         ))
     return out
 
@@ -1055,11 +1166,13 @@ def _robot_tablet_status(db: Session, robot_id: int) -> RobotTabletStatus:
     # 비상정지 표시(요청 6번). 배차가 없을 때도 눌려 있으면 알려야 하므로
     # **세션 유무와 무관하게** 먼저 읽는다.
     estop = _estop_pressed(robot.ip_address if robot else None)
+    # slim 로봇 화면 필드 — 세션이 없어도(렉을 든 채 정지 등) 보여야 하므로 먼저 읽는다
+    slim_extra = _slim_fields(robot_id, robot.ip_address if robot else None)
 
     session = dispatch_crud.get_active_session(db, robot_id)
     if not session:
         return RobotTabletStatus(robot_id=robot_id, robot_name=robot_name,
-                                 active=False, estop=estop)
+                                 active=False, estop=estop, **slim_extra)
 
     wps = dispatch_crud.list_waypoints(db, session.id)
     poi_ids = {w.poi_id for w in wps if w.poi_id}
@@ -1098,6 +1211,7 @@ def _robot_tablet_status(db: Session, robot_id: int) -> RobotTabletStatus:
         is_last=is_last,
         can_confirm=can_confirm,
         estop=estop,
+        **slim_extra,
         waypoints=[
             WaypointBrief(seq=w.seq, poi_id=w.poi_id,
                           poi_name=poi_names.get(w.poi_id), status=w.status)
@@ -1375,16 +1489,43 @@ def ack_notice(notice_id: int):
 # ══════════════════════════════════════════════════════════
 
 
+def _active_kinds(db: Session) -> tuple[bool, bool]:
+    """지금 작업 중인 로봇에 (slim 이 있나, AutoXing 이 있나) — 전역 강제 종료 안내 문구용.
+
+    작업 중인 로봇이 없거나 조회에 실패하면 (False, True) — 종전 문구 그대로.
+    """
+    try:
+        ids = dispatch_service._active_robot_ids()
+        if not ids:
+            return False, True
+        ips = [r.ip_address for r in db.query(Robot).filter(Robot.id.in_(ids)).all()]
+        slim = slim_robots.slim_ip_set([ip for ip in ips if ip])
+        return bool(slim), any(ip not in slim for ip in ips)
+    except Exception:
+        return False, True
+
+
+# slim 로봇 강제 종료 = 그 자리 정지 (dispatch_service._force_clear_slim). 렉을 들고 있으면 사람이 내린다.
+_SLIM_FORCE_LINE = ("slim 로봇은 그 자리에 섭니다 — 렉을 들고 있으면 현장 확인 후 콘솔의 "
+                    "[렉 내리기]를, 아니면 {dest}")
+
+
 @router.post("/force-clear/current")
-def force_clear_current():
+def force_clear_current(db: Session = Depends(get_db)):
     """진행 중인 작업만 중지. **대기 중인 호출(예약)은 그대로 둔다.**"""
+    has_slim, has_other = _active_kinds(db)
     n = dispatch_service.force_clear_current()
+    lines = ["⚠ 현재 작업이 중지되었습니다."]
+    if has_other:
+        lines += ["로봇은 멈춘 자리에 랙을 내려놓고, 대기 호출이 있으면 그 R 지점으로 "
+                  "없으면 충전소로 이동합니다.",
+                  "놓인 랙은 작업자가 정리해 주세요."]
+    if has_slim:
+        lines.append(_SLIM_FORCE_LINE.format(
+            dest="대기 호출의 R 지점(호출이 없으면 충전소)으로 이동합니다."))
     notice_service.push(
         notice_service.KIND_JOB_FORCE_CLEAR,
-        "⚠ 현재 작업이 중지되었습니다.\n"
-        "로봇은 멈춘 자리에 랙을 내려놓고, 대기 호출이 있으면 그 R 지점으로 "
-        "없으면 충전소로 이동합니다.\n"
-        "놓인 랙은 작업자가 정리해 주세요.",
+        "\n".join(lines),
         targets=[notice_service.TARGET_CONSOLE],
         ack_required=True,
         key="force_clear",
@@ -1416,11 +1557,21 @@ def force_clear_one_robot(robot_id: int, scope: str, db: Session = Depends(get_d
     #   ★ 모르면(통신 실패) **들고 있다고 본다** — 후속 동작이 쓰는 기준과 같다
     #     ("안 들고 있는데 잭다운은 해가 없지만, 들고 있는데 건너뛰면 랙을 든 채
     #       충전소로 가버린다").
-    from app.services import jack_service as _js
-    try:
-        had_rack = _js.is_rack_loaded(robot.ip_address) is not False
-    except Exception:
-        had_rack = True
+    # 2026-12-07 — slim 로봇은 잭 조회(AutoXing)를 하지 않는다. 마지막 /rcs/state 로 본다(요청 없음).
+    #   slim 강제 종료는 '그 자리 정지' 다 — 렉을 들고 있으면 사람이 [렉 내리기] 를 누를 때까지 선다
+    #   (dispatch_service._force_clear_slim / _slim_force_followup_body).
+    is_slim = slim_robots.is_slim_ip(robot.ip_address)
+    if is_slim:
+        try:
+            had_rack = slim_delivery.held(robot.ip_address) or _sd.last_state(robot.ip_address) is None
+        except Exception:
+            had_rack = True
+    else:
+        from app.services import jack_service as _js
+        try:
+            had_rack = _js.is_rack_loaded(robot.ip_address) is not False
+        except Exception:
+            had_rack = True
 
     result = dispatch_service.force_clear_robot(robot_id, scope)
     # 2026-09-19 — Robot 모델의 컬럼 이름은 `name` 이다. `robot_name` 은 없다.
@@ -1430,7 +1581,23 @@ def force_clear_one_robot(robot_id: int, scope: str, db: Session = Depends(get_d
     name = robot.name or f"robot {robot_id}"
 
     # 알림은 **그 로봇 이름을 박아서** 띄운다 — 어느 로봇을 세웠는지가 핵심이다.
-    if scope == "current":
+    if is_slim:
+        # slim — 후속 처리가 실제 결과(렉 든 채 정지 / 충전소 / 예약 인계)로 같은 key 를 덮어쓴다
+        cancelled = int(result.get("cancelled", 0) or 0) if scope == "all" else 0
+        msg = "\n".join(
+            [f"⚠ [{name}] " + ("현재 작업을 중지했습니다." if scope == "current"
+                               else "작업을 전부 중지했습니다.")]
+            + ([f"이 로봇이 잡고 있던 호출 {cancelled}건도 취소되었습니다."] if cancelled else [])
+            + ["로봇을 그 자리에 세웠습니다."]
+            + (["렉을 들고 있으면 현장을 확인한 뒤 콘솔의 [렉 내리기]를 눌러 주세요."]
+               if had_rack else [])
+            + [("렉이 없으면 대기 호출의 R 지점으로, 호출이 없으면 충전소로 이동합니다."
+                if had_rack else "대기 호출이 있으면 그 R 지점으로, 없으면 충전소로 이동합니다.")
+               if scope == "current" else
+               ("렉이 없으면 충전소로 이동합니다." if had_rack else "충전소로 이동합니다.")])
+        kind = (notice_service.KIND_JOB_FORCE_CLEAR if scope == "current"
+                else notice_service.KIND_JOB_FORCE_CLEAR_ALL)
+    elif scope == "current":
         # 2026-09-19 — 문구 정리(현장 요청). "(다른 로봇은 그대로 진행합니다)" 삭제,
         #   용어를 '랙' → '대차' 로 통일. 이 알림은 목적지가 정해지면
         #   dispatch_service._push_followup_notice 가 같은 key 로 덮어쓴다.
@@ -1463,20 +1630,83 @@ def force_clear_one_robot(robot_id: int, scope: str, db: Session = Depends(get_d
 
 
 @router.post("/force-clear/all")
-def force_clear_all():
+def force_clear_all(db: Session = Depends(get_db)):
     """진행 중 작업 + 대기 중인 호출(예약)까지 전부 취소."""
+    has_slim, has_other = _active_kinds(db)
     result = dispatch_service.force_clear_all()
+    lines = ["⚠ 전체 작업이 중지되었습니다.", "대기 중이던 호출도 모두 취소되었습니다."]
+    if has_other:
+        lines += ["로봇은 멈춘 자리에 랙을 내려놓고 충전소로 복귀합니다.",
+                  "놓인 랙은 작업자가 정리해 주세요."]
+    if has_slim:
+        lines.append(_SLIM_FORCE_LINE.format(dest="충전소로 이동합니다."))
     notice_service.push(
         notice_service.KIND_JOB_FORCE_CLEAR_ALL,
-        "⚠ 전체 작업이 중지되었습니다.\n"
-        "대기 중이던 호출도 모두 취소되었습니다.\n"
-        "로봇은 멈춘 자리에 랙을 내려놓고 충전소로 복귀합니다.\n"
-        "놓인 랙은 작업자가 정리해 주세요.",
+        "\n".join(lines),
         targets=[notice_service.TARGET_CONSOLE],
         ack_required=True,
         key="force_clear",
     )
     return {"ok": True, **result}
+
+
+# ── slim 주행 설정 (콘솔 원격 제어 [설정] 탭, 2026-12-07) ─────────
+#   값의 원본은 로봇이다 — 로봇 /rcs/state 의 config 를 읽어 보여 주고, 바꾸면 config 명령을 보낸다(docs/13 §2·§3).
+#   범위 검사도 로봇이 한다(rcs_zone.zone_norm). 관제는 넘겨줄 뿐.
+
+
+def _slim_ip_or_409(robot_id: int) -> str:
+    from app.models.robot import Robot as _R
+    from app.database import SessionLocal as _SL
+    db = _SL()
+    try:
+        r = db.query(_R).filter(_R.id == robot_id).first()
+    finally:
+        db.close()
+    if not r or not r.ip_address or not slim_robots.is_slim_model(r.model):
+        raise HTTPException(status_code=404, detail="slim 로봇이 아닙니다")
+    return r.ip_address
+
+
+@router.get("/robot/{robot_id:int}/slim/drive")
+def slim_drive_get(robot_id: int):
+    ip = _slim_ip_or_409(robot_id)
+    cfg = _sd.drive_config(ip)
+    if cfg is None:
+        raise HTTPException(status_code=409, detail="로봇에서 설정을 읽지 못했습니다(연결 끊김 또는 로봇이 config 를 주지 않음)")
+    return {"ok": True, "robot_id": robot_id, **cfg}
+
+
+@router.put("/robot/{robot_id:int}/slim/drive")
+def slim_drive_put(robot_id: int, body: dict):
+    ip = _slim_ip_or_409(robot_id)
+    speed = body.get("speed")
+    zone = body.get("zone")
+    if speed is None and not zone:
+        raise HTTPException(status_code=400, detail="speed 또는 zone 이 필요합니다")
+    try:
+        _sd.set_drive_config(ip, speed=speed, zone=zone)
+    except _sd.SlimUnreachable as e:
+        raise HTTPException(status_code=409, detail=f"로봇에 닿지 않음 — {e}")
+    except _sd.SlimError as e:
+        raise HTTPException(status_code=400, detail=f"로봇이 거절: {e.message or e.code}")
+    logger.info("[dispatch] slim 주행 설정 robot=%s speed=%s zone=%s", robot_id, speed, zone)
+    cfg = _sd.drive_config(ip) or {}
+    return {"ok": True, "robot_id": robot_id, **cfg}
+
+
+@router.post("/robot/{robot_id:int}/slim/release-rack")
+def slim_release_rack(robot_id: int):
+    """[렉 내리기] — slim 로봇 전용 (2026-12-07).
+
+    slim 은 렉을 든 채 강제 종료되면 **그 자리에 멈추고 사람 확인을 기다린다**(docs/13, 결정 사항).
+    사람이 현장을 본 뒤 이 API 로 그 자리에서 리프트 내림 → 렉에서 빠져나오기를 시킨다.
+    화면 버튼은 4단계에서 붙인다.
+    """
+    ok, msg = dispatch_service.slim_release_rack(robot_id)
+    if not ok:
+        raise HTTPException(status_code=409, detail=msg)
+    return {"ok": True, "robot_id": robot_id}
 
 
 # ── 단일 이동 (연구용, 2026-09-23) ───────────────────────────────

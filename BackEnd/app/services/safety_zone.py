@@ -829,6 +829,22 @@ _ZERO_REJECTED: dict[str, bool] = {}
 #  왜 — 허용치 0 은 직선에서 미세 S자(13초 평균 8.8번 보정), 0 초과는 막히면 스스로 회피.
 #  둘의 좋은 점만 쓰려는 것. cruise_tolerance 가 0 이면(기본) 아무것도 하지 않는다.
 TOL_GUARD_MIN_SEC = 1.0      # 같은 로봇에 갈아타기 명령을 이보다 자주 보내지 않는다
+# 허용치 판단용 넓은 띠 — 로봇 반폭 + 이만큼(m). S600(반폭 약 0.5)이면 좌우 약 0.8 m.
+#   2026-11-30 현장: 사람이 중심에서 약간 옆에 서 있으면 좁은 감속 띠(0.2)에 안 걸려
+#   허용치 0.05 그대로 지나가다 로봇이 스스로 회피했다.
+TOL_BAND_MARGIN_M = 0.3
+TOL_LOOKAHEAD_M = 3.0        # 앞끝 기준 이 거리까지 본다 (YELLOW 와 같은 3 m)
+TOL_WALL_CHECK_MAX = 80      # 넓은 띠는 통로 벽 점이 많이 걸려 더 많이 훑어야 사람을 놓치지 않는다
+TOL_RELAX_SEC = 2.0          # 옆 물체가 사라진 뒤 이만큼 지나야 평소 허용치로 되돌린다
+
+
+def waypoint_route_cruise_on() -> bool:
+    """평소 허용치 기능이 켜져 있나 (꺼져 있으면 넓은 띠 계산을 건너뛴다)."""
+    try:
+        from app.services import waypoint_route
+        return waypoint_route.cruise_tolerance() > 0
+    except Exception:
+        return False
 
 
 def _tol_guard(ip: str, zone: str, mc: dict, st: dict) -> None:
@@ -1101,7 +1117,6 @@ def _worker(ip: str) -> None:
                     _set_state(ip, CLEAR, None)
 
                 action, moving = _current_move(ip, move_cache)
-                _tol_guard(ip, zone, move_cache, tol_state)
 
                 # 자기가 든 랙을 장애물로 잡지 않도록, 무시 범위를 현재 풋프린트에서 뽑는다.
                 # 고정값(near_min)만 쓰면 랙을 들었을 때 랙 앞끝이 그 밖으로 나와
@@ -1142,6 +1157,31 @@ def _worker(ip: str) -> None:
                 edge = None if raw_dist is None else max(0.0, raw_dist - front)
 
                 now = time.time()
+
+                # ── 허용치 갈아타기용 '넓은 띠' (2026-11-30 현장) ──
+                #   감속·정지는 좁은 띠(band_half_w)로 판정하지만, 허용치를 열어 둔 채로
+                #   로봇 몸통 폭 안에 걸치는 옆 물체를 지나가면 로봇이 **스스로 회피**한다
+                #   (사람이 중심에서 약간 옆에 서 있을 때 실제 발생). 그래서 허용치 판단만은
+                #   로봇 반폭 + 여유 폭으로 보고, 걸리면 허용치 0 으로 갈아탄다.
+                if hit is not None:
+                    tol_state["side_t"] = now
+                elif waypoint_route_cruise_on():
+                    for cand in candidates_in_band(pts, px_e, py_e, pose[2],
+                                                   half + TOL_BAND_MARGIN_M, near,
+                                                   TOL_LOOKAHEAD_M + front,
+                                                   limit=TOL_WALL_CHECK_MAX):
+                        if map_image.is_wall_at(meta, cand[2], cand[3], WALL_TOLERANCE_M):
+                            continue
+                        tol_state["side_t"] = now
+                        if now - tol_state.get("side_log", 0.0) > 5:
+                            logger.info(f"[safety] {ip} 옆 물체 감지 — 앞 {cand[0] - front:.2f} m · "
+                                        f"좌우 {cand[1]:+.2f} m (감속 띠 밖) → 허용치 0 유지")
+                            tol_state["side_log"] = now
+                        break
+                tol_zone = zone
+                if zone == CLEAR and now - tol_state.get("side_t", 0.0) < TOL_RELAX_SEC:
+                    tol_zone = "side"
+                _tol_guard(ip, tol_zone, move_cache, tol_state)
 
                 # 걸어둔 속도를 주기적으로 다시 보낸다.
                 # 전이할 때 한 번만 보내면 ① POST 실패 ② 콘솔 속도 슬라이더가
@@ -1361,7 +1401,9 @@ def _worker(ip: str) -> None:
                 last_speed_sent = now
                 # 존이 바뀐 바로 그 틱에 허용치도 맞춘다 (다음 틱까지 기다리지 않는다)
                 tol_state["t"] = 0.0
-                _tol_guard(ip, zone, move_cache, tol_state)
+                _tol_guard(ip, "side" if (zone == CLEAR and now - tol_state.get("side_t", 0.0)
+                                          < TOL_RELAX_SEC) else zone,
+                           move_cache, tol_state)
                 _set_state(ip, zone, edge)
 
         except (WebSocketException, OSError) as e:
@@ -1410,7 +1452,11 @@ def _supervisor_loop() -> None:
                     Robot.is_active == True,       # noqa: E712
                     Robot.ip_address != None,      # noqa: E711
                 ).all()
-                roster = [r.ip_address for r in robots]
+                # slim 로봇은 건너뜀 — 안전거리 Yellow/Red 는 로봇이 스스로 판정한다(docs/13 결정 3).
+                # 이 감시는 AutoXing WS 토픽을 읽고 /robot-params 로 속도를 밀어 넣는다 — slim 에 보내면 안 된다
+                from app.services import slim_robots
+                roster = [r.ip_address for r in robots
+                          if not slim_robots.is_slim_model(r.model)]
             finally:
                 db.close()
 

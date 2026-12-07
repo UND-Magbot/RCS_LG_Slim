@@ -9,6 +9,7 @@ type RobotItem = {
   sn: string;
   name: string;
   ip_address: string | null;
+  is_slim?: boolean;
 };
 
 type RobotMapItem = {
@@ -31,6 +32,7 @@ export function MapSyncModal({
   areaName,
   onSyncComplete,
   mode: propMode = "poi",
+  slimMap = false,
 }: MapSyncModalProps) {
   const [search, setSearch] = useState("");
   const [selectedSns, setSelectedSns] = useState<Set<string>>(new Set());
@@ -136,8 +138,9 @@ export function MapSyncModal({
         )
       );
 
+      let slimMessage: string | undefined;
       try {
-        if (syncMode === "map") {
+        if (syncMode === "map" && !robot.is_slim) {
           // ── 맵 동기화 : SLAM 맵(carto_map) 자체를 교체한다.
           //    로봇이 새 맵을 읽으려면 서비스 재시작이 필요해 60~90초 걸린다.
           //    POI·가상벽은 백엔드가 재시작 완료를 확인한 뒤 자동으로 다시 넣는다.
@@ -155,11 +158,16 @@ export function MapSyncModal({
           });
         } else {
           // ── POI 동기화 : 충전소·작업위치·가상벽만 전송. 재시작 없음(수 초).
-          await apiFetch(`/api/map/maps/${mapId}/sync-overlays`, {
+          //    slim 로봇이면 [맵 동기화]·[POI 동기화] 모두 여기로 — 백엔드가 지도 묶음(로봇과 다를 때만)·
+          //    use_map·POI 전체·구역을 한 번에 맞춘다(docs/13 §4-3 ④, slim_map.push_map).
+          //    관제에 지도 원본(묶음)이 없는 맵은 백엔드가 not_slim_map 으로 거절한다 — 로봇 지금 지도에
+          //    '다시 연결'하던 옛 방식은 없앴다(2026-12-07 AutoXing 맵 POI 가 slim 로봇에 잘못 들어간 사고).
+          const res = await apiFetch<{ message?: string }>(`/api/map/maps/${mapId}/sync-overlays`, {
             method: "POST",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({ robot_ip: robot.ip_address }),
           });
+          if (res?.message) slimMessage = res.message;
         }
 
         setResults((prev) =>
@@ -169,9 +177,9 @@ export function MapSyncModal({
                   ...r,
                   status: "success" as const,
                   message:
-                    syncMode === "map"
+                    syncMode === "map" && !robot.is_slim
                       ? "맵 업로드 완료 — 로봇 재시작 후 POI·가상벽 자동 재적용(약 90초)"
-                      : "POI·가상벽 적용 완료",
+                      : slimMessage ?? "POI·가상벽 적용 완료",
                 }
               : r
           )
@@ -213,6 +221,9 @@ export function MapSyncModal({
   }, [open, propMode]);
 
   const hasResults = results.length > 0;
+  // slim 로봇에는 [맵핑 시작]에서 맵핑·저장한 맵만 보낸다 — AutoXing 맵이면 실행을 막는다
+  const slimBlocked =
+    !slimMap && robots.some((r) => selectedSns.has(r.sn) && r.is_slim);
 
   return (
     <Modal open={open} onClose={handleClose} title="로봇 동기화" width="600px">
@@ -281,7 +292,7 @@ export function MapSyncModal({
           </div>
 
           {/* 로봇 맵 선택 (대상 맵) */}
-          {selectedSns.size > 0 && (
+          {selectedSns.size > 0 && !slimMap && (
             <div style={{ marginTop: "var(--space-3)", padding: "8px 0", borderTop: "1px solid var(--border-color)" }}>
               <label style={{ fontSize: "13px", fontWeight: 600, marginBottom: 4, display: "block" }}>
                 대상 로봇 맵
@@ -355,7 +366,14 @@ export function MapSyncModal({
           background: "var(--bg-surface-2)", border: "1px solid var(--border)",
           borderRadius: 6, color: "var(--text-secondary)",
         }}>
-          {mode === "poi" ? (
+          {slimBlocked ? (
+            <div style={{ color: "var(--danger)" }}><b>slim 로봇에는 보낼 수 없는 맵입니다.</b> 이 맵은 slim 지도가 아닙니다(AutoXing 맵 등).
+              slim 로봇에는 <b>[맵핑 시작]에서 맵핑·저장한 맵</b>만 보낼 수 있습니다 — slim 로봇 선택을 해제하세요.</div>
+          ) : slimMap ? (
+            <div><b>맵 동기화 (slim)</b> — 로봇 지도가 이 맵과 다르면 지도를 보내고(약 20 MB, 처음 한 번) 그 지도로 바꾼 뒤,
+              POI 전체를 보냅니다. 지도가 같으면 POI 만 보냅니다(몇 초). 지도를 바꾸면 위치추정이 다시 시작되므로
+              <b> 로봇이 서 있고 렉을 내린 상태</b>에서 하고, 끝나면 로봇 위치가 맞는지 확인하세요.</div>
+          ) : mode === "poi" ? (
             <div><b>POI 동기화</b> — 충전소 · 작업위치 · <b>가상벽</b>만 전송합니다. 로봇 재시작 없이 몇 초면 끝납니다.</div>
           ) : (
             <div><b>맵 동기화</b> — SLAM 맵 자체를 교체합니다. <b>로봇이 재시작되어 60~90초</b> 걸리며,
@@ -373,11 +391,11 @@ export function MapSyncModal({
           <button
             className="btn btn--primary"
             onClick={() => handleSync(mode)}
-            disabled={selectedSns.size === 0 || syncing}
+            disabled={selectedSns.size === 0 || syncing || slimBlocked}
           >
             {syncing
-              ? (mode === "map" ? "맵 동기화 중..." : "POI 동기화 중...")
-              : (mode === "map" ? "맵 동기화 실행" : "POI 동기화 실행")}
+              ? (mode === "map" || slimMap ? "맵 동기화 중..." : "POI 동기화 중...")
+              : (mode === "map" || slimMap ? "맵 동기화 실행" : "POI 동기화 실행")}
           </button>
         )}
       </div>

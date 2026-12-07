@@ -119,7 +119,13 @@ def _apply_saved_speeds():
     db = SessionLocal()
     try:
         robots = db.query(Robot).filter(Robot.is_active == True, Robot.ip_address != None, Robot.max_speed != None).all()
+        from app.services import slim_robots
         for r in robots:
+            # slim 로봇은 건너뜀 — /robot-params·회전 속도 상한은 AutoXing API.
+            # slim 의 속도 상한은 로봇 설정이 가진다(관제→로봇 통신은 /rcs/* 네 개만 — docs/13)
+            if slim_robots.is_slim_model(r.model):
+                logging.getLogger(__name__).info(f"[startup] 속도 적용 건너뜀(slim): {r.name}")
+                continue
             try:
                 requests.post(
                     f"http://{r.ip_address}:8090/robot-params",
@@ -183,6 +189,12 @@ async def lifespan(application: FastAPI):
         safety_zone.start()
     except Exception as e:
         log.warning(f"[startup] safety_zone 시작 실패: {e}")
+    # slim 로봇 상태 폴러 — /rcs/state 를 0.5~2초마다 받아 둔다(화면은 이 캐시만 읽음, docs/13 §2)
+    try:
+        from app.services import slim_state_poller
+        slim_state_poller.start()
+    except Exception as e:
+        log.warning(f"[startup] slim_state_poller 시작 실패: {e}")
     # 데드락 자동 감지/양보 기능 비활성화 — 사이트에 좁은 통로 없어 양보 불필요
     # 다시 켜려면 아래 두 줄 주석 해제
     # log.info("[startup] deadlock_monitor.start...")

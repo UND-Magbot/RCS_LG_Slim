@@ -160,7 +160,55 @@ def _reachable(ip: str, port: int, timeout: float = REACH_TIMEOUT) -> bool:
         return False
 
 
+# slim mode → 화면 RUNSTATE(EXECUTING·IDLE·CHARGING·OFFLINE 넷만 안다). 자세한 건 SLIM_* 필드로
+_SLIM_IDLE_MODES = {"idle", "waiting", "estop", "error"}
+
+
+def _slim_live_item(ip: str) -> dict:
+    """slim 로봇 — 로봇에 묻지 않고 상태 폴러 캐시(`/rcs/state`)로 같은 키를 채운다 (docs/13 §2)."""
+    from app.robot_api import slim_driver as sd
+    st = sd.last_state(ip)
+    if not st or not sd.is_online(ip):
+        item = _offline_item(ip, {"rcs_state": "응답 없음(연속 실패 또는 /rcs/state 미구현)"})
+        item["SLIM"] = True
+        return item
+    mode = str(st.get("mode") or "")
+    batt = st.get("battery") or {}
+    if mode == "charging" or (mode in ("idle", "") and batt.get("charging")):
+        runstate = "CHARGING"
+    elif mode in _SLIM_IDLE_MODES or not mode:
+        runstate = "IDLE"
+    else:
+        runstate = "EXECUTING"
+    return {
+        "IP": ip,
+        "SN": "N/A",
+        "ROBOTNAME": st.get("robot_name", "N/A"),
+        "MODEL": "slim",
+        "NICKNAME": None,
+        "AXBOT_VERSION": None,
+        "PLATFORM": st.get("api_version"),
+        "RUNSTATE": runstate,
+        "ONLINE": "Online",
+        "SIGNAL": "N/A",
+        "POWER(%)": _to_power(batt.get("soc"), True),
+        "errors": {},
+        # slim 전용 — 화면이 쓰면 쓴다
+        "SLIM": True,
+        "SLIM_MODE": mode,
+        "SLIM_TITLE": st.get("title") or "",
+        "SLIM_ZONE": st.get("zone"),
+        "SLIM_BLOCKED_S": st.get("blocked_s"),
+        "SLIM_ESTOP": bool(st.get("estop")),
+        "SLIM_ALARMS": [a.get("message") for a in (st.get("alarms") or []) if isinstance(a, dict)],
+        "SLIM_MAP": st.get("map"),
+    }
+
+
 def fetch_robot_live(ip: str, secret: str) -> dict:
+    from app.services.slim_robots import is_slim_ip
+    if is_slim_ip(ip):
+        return _slim_live_item(ip)
     rest_data: dict = {}
     errors: dict = {}
     online = False

@@ -1,0 +1,9 @@
+시험 20261130_130302_along_given_route_to_W2
+상태 succeeded  move_id=438
+명령 {"type": "along_given_route", "target_x": -5.275, "target_y": 16.0475, "target_ori": 2.25, "route_coordinates": "-6.5825, 14.9900, -5.2750, 16.0475", "detour_tolerance": 0.0, "creator": "s600_straight_test"}
+샘플 193개 (중간 구간 19개)
+최대 편차      1.2 cm
+RMS 편차       0.4 cm
+좌우 교차   0 회
+heading σ     1.03 °
+중간구간    2.0 s

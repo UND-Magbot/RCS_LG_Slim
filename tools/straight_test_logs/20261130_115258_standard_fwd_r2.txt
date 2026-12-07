@@ -1,0 +1,9 @@
+시험 20261130_115258_standard_fwd_r2
+상태 succeeded  move_id=326
+명령 {"type": "standard", "target_x": -5.275, "target_y": 16.0475, "target_ori": 2.25, "route_coordinates": "-1.9075, 11.9675, -5.2750, 16.0475", "detour_tolerance": 0.0, "creator": "s600_straight_test"}
+샘플 223개 (중간 구간 122개)
+최대 편차     46.7 cm
+RMS 편차      35.1 cm
+좌우 교차   0 회
+heading σ     3.21 °
+중간구간    14.0 s

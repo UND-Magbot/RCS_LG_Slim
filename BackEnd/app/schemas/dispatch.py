@@ -2,7 +2,14 @@
 from typing import Optional
 from datetime import datetime
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
+
+
+# slim 로봇 화면 필드 (2026-12-07, 4단계) — routers/dispatch.py `_slim_fields()` 참고.
+#   slim 로봇일 때만 응답에 키를 덧붙인다(slim · zone · blocked_s · alarms · mode · phase_text ·
+#   unreachable · rack_held). AutoXing 로봇 응답은 키 하나 바뀌지 않게 하려고 선언 대신
+#   extra="allow" 로 받는다.
+_SLIM_EXTRA = ConfigDict(extra="allow")
 
 
 class DispatchStartItem(BaseModel):
@@ -60,6 +67,8 @@ class DispatchStatusOut(BaseModel):
 class DispatchPOIStatusOut(BaseModel):
     """POI 기준 상태 (위치별 태블릿용).
 
+    slim 로봇이 이 위치 세션을 맡고 있으면 `robot_slim`(dict — _SLIM_EXTRA 필드)이 붙는다.
+
     state:
       empty       — 이 위치 비어있음, 호출 가능
       reserved    — 가용 로봇이 없어 예약됨 (로봇 종료 시 자동 호출 대기)
@@ -67,6 +76,7 @@ class DispatchPOIStatusOut(BaseModel):
       arrived     — 로봇이 이 위치에 도착 (awaiting_next)
       returning   — 로봇이 종료 시퀀스 중 (다른 위치로 가는 거 아님, standby 복귀)
     """
+    model_config = _SLIM_EXTRA
     poi_id: int
     poi_name: Optional[str] = None
     state: str
@@ -158,7 +168,8 @@ class POIConsoleItem(BaseModel):
 
 
 class ConsoleRobotItem(BaseModel):
-    """콘솔 사이드바의 로봇 한 장 (상태/배터리 + 직접 제어)."""
+    """콘솔 사이드바의 로봇 한 장 (상태/배터리 + 직접 제어). slim 로봇은 _SLIM_EXTRA 필드가 붙는다."""
+    model_config = _SLIM_EXTRA
     robot_id: int
     robot_name: str
     robot_ip: Optional[str] = None
@@ -205,7 +216,8 @@ class WaypointBrief(BaseModel):
 
 
 class RobotTabletStatus(BaseModel):
-    """로봇 부착 태블릿용 상태."""
+    """로봇 부착 태블릿용 상태. slim 로봇은 _SLIM_EXTRA 필드가 붙는다."""
+    model_config = _SLIM_EXTRA
     robot_id: int
     robot_name: Optional[str] = None
     active: bool = False                  # 진행 중인 배차가 있는지

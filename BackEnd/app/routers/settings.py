@@ -190,6 +190,9 @@ def update_voice(payload: VoiceSettingsUpdate):
             logger.exception(f"[settings] voice 저장 실패: {e}")
             raise HTTPException(500, f"설정 저장 실패: {e}")
     logger.info(f"[settings] voice 변경: {changes}")
+    # slim 로봇 — 다음 상태 폴링 때 음원·설정을 다시 맞춘다(services/slim_voice, docs/13 §4-5)
+    from app.services import slim_voice
+    slim_voice.mark_dirty()
 
     # 볼륨은 다음 재생 때가 아니라 지금 바로 반영돼야 조작감이 맞다.
     # 다만 오프라인 로봇이 있으면 소켓 타임아웃(수 초)까지 기다리게 되고
@@ -222,7 +225,11 @@ def _push_volume_to_robots(volume: int, mode: int) -> None:
             Robot.is_active == True,      # noqa: E712
             Robot.ip_address != None,     # noqa: E711
         ).all()
+        from app.services import slim_robots
         for r in robots:
+            # slim 로봇은 건너뜀 — 9000 음성 채널은 AutoXing 전용
+            if slim_robots.is_slim_model(r.model):
+                continue
             try:
                 robot_voice.set_volume(r.ip_address, r.serial_number or "", volume, mode)
             except Exception:

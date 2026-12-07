@@ -72,6 +72,8 @@ export default function RobotsPage() {
   const [syncMessage, setSyncMessage] = useState<string | null>(null);
   const [showRegisterModal, setShowRegisterModal] = useState(false);
   const [registerIp, setRegisterIp] = useState("");
+  // slim 로봇은 SN 이 없다 — 여기 적은 값을 SN 으로 쓴다. 비우면 서버가 slim-<로봇 이름> 으로 만든다(AutoXing 은 무시)
+  const [registerSn, setRegisterSn] = useState("");
   const [isRegistering, setIsRegistering] = useState(false);
   const [confirmModal, setConfirmModal] = useState<{
     deviceId: string;
@@ -223,7 +225,8 @@ export default function RobotsPage() {
     setSyncMessage(null);
     try {
       const res = await fetch(
-        `${process.env.NEXT_PUBLIC_API_URL}/api/robots/register-by-ip?ip=${encodeURIComponent(registerIp.trim())}`,
+        `${process.env.NEXT_PUBLIC_API_URL}/api/robots/register-by-ip?ip=${encodeURIComponent(registerIp.trim())}` +
+          (registerSn.trim() ? `&sn=${encodeURIComponent(registerSn.trim())}` : ""),
         { method: "POST" }
       );
       const data = await res.json();
@@ -231,13 +234,14 @@ export default function RobotsPage() {
       setSyncMessage(data.message);
       setShowRegisterModal(false);
       setRegisterIp("");
+      setRegisterSn("");
       fetchRobots();
     } catch (e) {
       setErrorMessage(`로봇 등록 실패: ${e instanceof Error ? e.message : String(e)}`);
     } finally {
       setIsRegistering(false);
     }
-  }, [registerIp]);
+  }, [registerIp, registerSn]);
 
   const selectedDevice = selectedDeviceId
     ? devices.find((d) => d.id === selectedDeviceId) ?? null
@@ -364,6 +368,17 @@ export default function RobotsPage() {
                   style={{ flex: 1 }}
                   disabled={isRegistering}
                 />
+                <input
+                  className="input"
+                  type="text"
+                  placeholder="SN (slim 로봇만 · 비우면 slim-로봇이름)"
+                  value={registerSn}
+                  maxLength={100}
+                  onChange={(e) => setRegisterSn(e.target.value)}
+                  onKeyDown={(e) => e.key === "Enter" && handleRegisterByIp()}
+                  style={{ width: 280 }}
+                  disabled={isRegistering}
+                />
                 <button
                   className="btn btn--primary"
                   onClick={handleRegisterByIp}
@@ -373,7 +388,7 @@ export default function RobotsPage() {
                 </button>
                 <button
                   className="btn btn--outline"
-                  onClick={() => { setShowRegisterModal(false); setRegisterIp(""); }}
+                  onClick={() => { setShowRegisterModal(false); setRegisterIp(""); setRegisterSn(""); }}
                 >
                   취소
                 </button>

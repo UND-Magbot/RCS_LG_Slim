@@ -208,6 +208,10 @@ def run_equip(robot_id: int, button: int) -> tuple[bool, str]:
     robot = ds._load_robot(robot_id)
     if not robot or not robot.ip_address:
         return False, "로봇 정보 없음 또는 IP 미설정"
+    # slim 거절 — 기구 동작 명령(EQUIP_COMMANDS)은 AutoXing 로봇 API 다. slim 은 /rcs/* 만 가진다(docs/13)
+    from app.services import slim_robots
+    if slim_robots.is_slim_model(robot.model):
+        return False, "slim 로봇은 현장 검증 기구 동작을 지원하지 않습니다 — AutoXing 전용 명령입니다(docs/13)"
     why = _busy_reason(robot_id)
     if why:
         return False, f"이동 중에는 기구 동작을 할 수 없습니다 — {why}"
@@ -312,6 +316,11 @@ def run_b1(robot_id: int) -> tuple[bool, str]:
         return False, "로봇 정보 없음 또는 IP 미설정"
     if not robot.is_active:
         return False, "비활성 로봇"
+    # slim 거절 — 버튼 1(충전소 접근·charge 도킹)은 AutoXing 이동 경로다.
+    # slim 은 로봇이 스스로 후진 도킹하는 `charge` 명령이며, 이 버튼에는 아직 연결하지 않았다(docs/13)
+    from app.services import slim_robots
+    if slim_robots.is_slim_model(robot.model):
+        return False, "slim 로봇은 현장 검증 버튼 1(충전소 도킹)을 아직 지원하지 않습니다 — 배송(R→J) 호출만 지원"
     why = _busy_reason(robot_id)
     if why:
         return False, why

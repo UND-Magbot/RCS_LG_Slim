@@ -27,6 +27,10 @@ type MapTopBarProps = {
   onSave: () => void;
   onSync: (mode: "map" | "poi") => void;
   onRelocalize: () => void;
+  /** slim 로봇 지도(맵핑 화면·가져오기). slim 로봇이 있을 때만 넘긴다 */
+  onSlimMap?: () => void;
+  /** slim 지도 맵이면 [POI 동기화]를 숨기고 [맵 동기화] 하나로 지도·POI 를 함께 보낸다 (docs/13 결정 7 개정) */
+  slimMapSelected?: boolean;
   onDelete: () => void;
   onApply?: () => void;
   /** 영역 복사 — 맵 + POI · 경로선 · 구역을 '<이름>_사본' 영역으로 (장애물 지우기 전/후 맵 보관용) */
@@ -49,6 +53,8 @@ export function MapTopBar({
   onSave,
   onSync,
   onRelocalize,
+  onSlimMap,
+  slimMapSelected = false,
   onDelete,
   onApply,
   onCopy,
@@ -142,19 +148,30 @@ export function MapTopBar({
             >적용</button>
           )}
           <button className="map-top-bar__btn" onClick={onSave}>저장</button>
-          <button
-            className="map-top-bar__btn"
-            onClick={() => onSync("poi")}
-            disabled={syncDisabled}
-            title="충전소·작업위치·가상벽만 전송합니다. 로봇 재시작 없이 몇 초면 끝납니다."
-          >POI 동기화</button>
+          {!slimMapSelected && (
+            <button
+              className="map-top-bar__btn"
+              onClick={() => onSync("poi")}
+              disabled={syncDisabled}
+              title="충전소·작업위치·가상벽만 전송합니다. 로봇 재시작 없이 몇 초면 끝납니다."
+            >POI 동기화</button>
+          )}
           <button
             className="map-top-bar__btn"
             onClick={() => onSync("map")}
             disabled={syncDisabled}
-            title="SLAM 맵 자체를 교체합니다. 로봇 재시작 60~90초. 맵을 새로 만들었을 때만 쓰세요."
+            title={slimMapSelected
+              ? "이 맵의 지도(로봇과 다를 때만)와 POI 를 로봇에 보냅니다. POI 만 고쳤을 때도 이 버튼."
+              : "SLAM 맵 자체를 교체합니다. 로봇 재시작 60~90초. 맵을 새로 만들었을 때만 쓰세요."}
           >맵 동기화</button>
           <button className="map-top-bar__btn" onClick={onRelocalize}>위치재조정</button>
+          {onSlimMap && (
+            <button
+              className="map-top-bar__btn"
+              onClick={onSlimMap}
+              title="slim 로봇 지도 — 맵핑 진행 화면을 보고, 다 그린 지도를 이 구역 맵으로 가져옵니다."
+            >slim 지도</button>
+          )}
           {onCopy && (
             <button
               className="map-top-bar__btn"
